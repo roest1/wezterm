@@ -1,0 +1,124 @@
+# Weekly check that this fork's `shaders` branch is on top of wezterm main.
+# Only this fork runs it. A red run means something needs you; its summary
+# says what:
+#   - main moved on: a "Merge wezterm main" PR is open. Merge it with a merge
+#     commit, then on your machine: git submodule update --remote src && ./build
+#   - PR #8076 has new commits: review them before merging them in, then
+#     update REVIEWED_HEAD below.
+#   - PR #8076 was merged or closed upstream: go back to official WezTerm.
+#   - main conflicts outside Cargo.lock: merge it by hand.
+name: shaders-sync
+
+on:
+  schedule:
+    - cron: "17 13 * * 1" # Mondays, 13:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: shaders-sync
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PR: "8076"
+  # The PR head whose code was reviewed (2026-12-02). Change it only after
+  # reviewing the PR's new commits.
+  REVIEWED_HEAD: e166d5eb501a4bc022ab851f9a849711c189665f
+  BRANCH: shaders
+  SYNC_BRANCH: auto/merge-main
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync:
+    if: github.repository == 'roest1/wezterm'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      # The fork inherits wezterm's own CI; some of it has no repository
+      # guard and would run here. Turn off everything but this file, every
+      # week, so workflows added upstream get turned off too.
+      - name: Keep wezterm's own workflows off
+        run: |
+          gh workflow list --repo "$GITHUB_REPOSITORY" --all --limit 200 --json id,path,state \
+            --jq '.[] | select(.state == "active" and .path != ".github/workflows/shaders-sync.yml") | .id' |
+          while read -r id; do gh workflow disable "$id" --repo "$GITHUB_REPOSITORY"; done
+
+      - name: Check PR upstream
+        run: |
+          info=$(gh api "repos/wezterm/wezterm/pulls/$PR" --jq '"\(.state) \(.merged) \(.head.sha)"')
+          read -r state merged head <<< "$info"
+          fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ "$merged" = true ] && fail "PR #$PR is merged upstream. Go back to official WezTerm and retire this fork."
+          [ "$state" = open ] || fail "PR #$PR was closed without merging. Decide whether to keep this fork."
+          [ "$head" = "$REVIEWED_HEAD" ] || fail "PR #$PR has new commits (head $head). Review them, merge them into $BRANCH, then set REVIEWED_HEAD in this workflow."
+          echo "PR #$PR is open and still at the reviewed head." >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+
+      - name: Merge wezterm main
+        id: merge
+        run: |
+          fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags https://github.com/wezterm/wezterm.git main
+          main=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$main" HEAD; then
+            echo "$BRANCH already contains wezterm main (${main:0:7})." >> "$GITHUB_STEP_SUMMARY"
+            echo "uptodate=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -b "$SYNC_BRANCH"
+          if ! git merge --no-edit -m "Merge wezterm main (${main:0:7})" "$main"; then
+            others=$(git diff --name-only --diff-filter=U | grep -vx Cargo.lock | tr '\n' ' ' || true)
+            [ -z "$others" ] || fail "Merging wezterm main (${main:0:7}) conflicts outside Cargo.lock: $others. Merge it by hand."
+            # Take main's lock file; the build below adds the PR's crates back.
+            git checkout --theirs Cargo.lock
+            git add Cargo.lock
+            git commit --no-edit
+          fi
+          echo "main=${main:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Install the Rust toolchain
+        if: steps.merge.outputs.uptodate != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install build dependencies
+        if: steps.merge.outputs.uptodate != 'true'
+        run: sudo env CI=yes PATH="$PATH" ./get-deps
+
+      # Debug build of the two crates the PR changes. Their tests include the
+      # shader compile tests; the GPU ones skip themselves without a GPU.
+      - name: Build and test
+        if: steps.merge.outputs.uptodate != 'true'
+        run: cargo test -p wezterm-gui -p config
+
+      - name: Open the merge PR
+        if: steps.merge.outputs.uptodate != 'true'
+        env:
+          MAIN: ${{ steps.merge.outputs.main }}
+        run: |
+          if ! git diff --quiet -- Cargo.lock; then
+            git commit -m "Cargo.lock after merging wezterm main" -- Cargo.lock
+          fi
+          git push --force origin "$SYNC_BRANCH"
+          url=$(gh pr list --head "$SYNC_BRANCH" --base "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [ -z "$url" ]; then
+            url=$(gh pr create --base "$BRANCH" --head "$SYNC_BRANCH" \
+              --title "Merge wezterm main ($MAIN)" \
+              --body "Made by the weekly shaders-sync run: wezterm main ($MAIN) merged into \`$BRANCH\`; \`wezterm-gui\` and \`config\` build and pass their tests. Merge with a merge commit (squash and rebase are off), then on your machine: \`git submodule update --remote src && ./build\`.")
+          fi
+          msg="$BRANCH is behind wezterm main ($MAIN). Merge $url to turn this green."
+          echo "::error::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
