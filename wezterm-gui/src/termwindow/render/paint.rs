@@ -116,10 +116,11 @@ impl crate::TermWindow {
         metrics::histogram!("gui.paint.impl.rate").record(1.);
 
         // When post-process shaders are active, schedule continuous redraws
-        // so that time-based shader effects animate smoothly
+        // so that time-based shader effects animate. 33 ms (~30 fps) instead of
+        // 16 ms (~60 fps): half the GPU work, and slow effects look the same.
         if self.post_process.is_some() {
             let mut anim = self.has_animation.borrow_mut();
-            let next = Instant::now() + Duration::from_millis(16);
+            let next = Instant::now() + Duration::from_millis(33);
             match *anim {
                 Some(existing) if existing <= next => {}
                 _ => {
