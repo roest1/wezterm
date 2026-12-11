@@ -549,7 +549,8 @@ pub(crate) struct PendingEvent {
 
 /// How far in from a window edge a press resizes the window, in surface units.
 const RESIZE_BORDER: i32 = 5;
-/// How far along an edge from a corner a press resizes both ways.
+/// The size of the square in each corner that resizes both ways. Bigger than
+/// the border, as a compositor may round the corner and hide its outermost part.
 const RESIZE_CORNER: i32 = 16;
 
 fn resize_edge(
@@ -563,16 +564,15 @@ fn resize_edge(
     if x < 0 || y < 0 || x >= width || y >= height {
         return None;
     }
-    let on_side = x < border || x >= width - border;
-    let on_top_or_bottom = y < border || y >= height - border;
-    if !on_side && !on_top_or_bottom {
-        return None;
-    }
-    // Along one edge, the other axis only has to be near its corner.
-    let left = x < if on_top_or_bottom { corner } else { border };
-    let right = x >= width - if on_top_or_bottom { corner } else { border };
-    let top = y < if on_side { corner } else { border };
-    let bottom = y >= height - if on_side { corner } else { border };
+    let near_side = x < corner || x >= width - corner;
+    let near_top_or_bottom = y < corner || y >= height - corner;
+    let reach = if near_side && near_top_or_bottom {
+        corner
+    } else {
+        border
+    };
+    let (left, right) = (x < reach, x >= width - reach);
+    let (top, bottom) = (y < reach, y >= height - reach);
     Some(match (left, right, top, bottom) {
         (true, _, true, _) => XdgResizeEdge::TopLeft,
         (_, true, true, _) => XdgResizeEdge::TopRight,
@@ -581,7 +581,8 @@ fn resize_edge(
         (true, ..) => XdgResizeEdge::Left,
         (_, true, ..) => XdgResizeEdge::Right,
         (_, _, true, _) => XdgResizeEdge::Top,
-        _ => XdgResizeEdge::Bottom,
+        (_, _, _, true) => XdgResizeEdge::Bottom,
+        _ => return None,
     })
 }
 
@@ -616,8 +617,12 @@ mod resize_edge_tests {
     }
 
     #[test]
-    fn corners_reach_along_both_edges() {
+    fn corners_are_squares() {
         assert_eq!(at(0, 15), Some(XdgResizeEdge::TopLeft));
+        assert_eq!(at(15, 15), Some(XdgResizeEdge::TopLeft));
+        assert_eq!(at(785, 585), Some(XdgResizeEdge::BottomRight));
+        assert_eq!(at(0, 16), Some(XdgResizeEdge::Left));
+        assert_eq!(at(16, 0), Some(XdgResizeEdge::Top));
         assert_eq!(at(15, 0), Some(XdgResizeEdge::TopLeft));
         assert_eq!(at(785, 0), Some(XdgResizeEdge::TopRight));
         assert_eq!(at(0, 585), Some(XdgResizeEdge::BottomLeft));
@@ -627,7 +632,8 @@ mod resize_edge_tests {
     #[test]
     fn inside_and_outside_are_not_edges() {
         assert_eq!(at(5, 300), None);
-        assert_eq!(at(15, 15), None);
+        assert_eq!(at(16, 16), None);
+        assert_eq!(at(10, 16), None);
         assert_eq!(at(-1, 300), None);
         assert_eq!(at(800, 300), None);
     }
@@ -818,13 +824,6 @@ impl WaylandWindowInner {
             );
             self.last_mouse_coords = coords;
 
-            // With a button down this is a drag that began inside the window,
-            // such as a selection, so the edges don't count.
-            let edge = if self.mouse_buttons == MouseButtons::NONE {
-                self.resize_edge_at(coords)
-            } else {
-                None
-            };
             let event = MouseEvent {
                 kind: MouseEventKind::Move,
                 coords,
@@ -836,8 +835,7 @@ impl WaylandWindowInner {
                 modifiers: self.modifiers,
             };
             self.events.dispatch(WindowEvent::MouseEvent(event));
-            if let Some(edge) = edge {
-                // After the dispatch, which sets a cursor of its own.
+            if let Some(edge) = self.hovered_resize_edge() {
                 self.set_cursor(Some(resize_cursor(edge)));
             }
             self.refresh_frame();
@@ -850,11 +848,8 @@ impl WaylandWindowInner {
                 MousePress::Middle => MouseButtons::MIDDLE,
             };
 
-            if button == MousePress::Left
-                && state == ButtonState::Pressed
-                && self.mouse_buttons == MouseButtons::NONE
-            {
-                if let Some(edge) = self.resize_edge_at(self.last_mouse_coords) {
+            if button == MousePress::Left && state == ButtonState::Pressed {
+                if let Some(edge) = self.hovered_resize_edge() {
                     // The compositor takes the pointer and keeps the release,
                     // so this press must not reach the terminal either.
                     self.request_drag_resize(edge);
@@ -1089,6 +1084,13 @@ impl WaylandWindowInner {
         if !PendingMouse::in_window(&self.pending_mouse) {
             return;
         }
+
+        // The terminal asks for its own cursor on every move, and that request
+        // is queued, so it lands after ours. On an edge, ours wins.
+        let cursor = match self.hovered_resize_edge() {
+            Some(edge) => Some(resize_cursor(edge)),
+            None => cursor,
+        };
 
         let conn = Connection::get().unwrap().wayland();
         let state = conn.wayland_state.borrow_mut();
@@ -1375,7 +1377,10 @@ impl WaylandWindowInner {
                 .config
                 .window_decorations
                 .contains(WindowDecorations::RESIZE)
-            || self.config.window_decorations.contains(WindowDecorations::TITLE)
+            || self
+                .config
+                .window_decorations
+                .contains(WindowDecorations::TITLE)
             || !self.window_state.can_resize()
         {
             return None;
@@ -1387,6 +1392,15 @@ impl WaylandWindowInner {
             self.surface_to_pixels(RESIZE_BORDER) as isize,
             self.surface_to_pixels(RESIZE_CORNER) as isize,
         )
+    }
+
+    /// The edge a press would resize from right now. None with a button down:
+    /// that is a drag from inside the window, such as a selection.
+    fn hovered_resize_edge(&self) -> Option<XdgResizeEdge> {
+        if self.mouse_buttons != MouseButtons::NONE {
+            return None;
+        }
+        self.resize_edge_at(self.last_mouse_coords)
     }
 
     /// Ask the compositor to start an interactive resize from `edge`.
