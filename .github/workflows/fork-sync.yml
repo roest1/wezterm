@@ -115,7 +115,7 @@ jobs:
       # need a GPU skip themselves without one.
       - name: Build and test
         if: steps.merge.outputs.uptodate != 'true'
-        run: cargo test -p wezterm-gui -p config -p window -p mux
+        run: cargo test -p wezterm-gui -p config -p window -p mux --features window/wayland
 
       - name: Open the merge PR
         if: steps.merge.outputs.uptodate != 'true'
