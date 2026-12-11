@@ -9,7 +9,7 @@ use ::window::{
 use config::keyassignment::{KeyAssignment, MouseEventTrigger, SpawnTabDomain};
 use config::MouseEventAltScreen;
 use mux::pane::{Pane, WithPaneLines};
-use mux::tab::SplitDirection;
+use mux::tab::{SplitDirection, TabId};
 use mux::Mux;
 use mux_lua::MuxPane;
 use std::convert::TryInto;
@@ -129,9 +129,19 @@ impl super::TermWindow {
                     // Completed a window drag
                     return;
                 }
-                if press == &MousePress::Left && self.dragging.take().is_some() {
-                    // Completed a drag
-                    return;
+                if press == &MousePress::Left {
+                    if let Some((item, _)) = self.dragging.take() {
+                        // Completed a drag
+                        self.dragging_tab_start_offset = None;
+                        if let UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) = item.item_type
+                        {
+                            if self.is_tear_off(&item, &event) {
+                                self.tear_off_tab(tab_idx);
+                            }
+                        }
+                        context.invalidate();
+                        return;
+                    }
                 }
             }
 
@@ -332,6 +342,121 @@ impl super::TermWindow {
         self.dragging.replace((item, start_event));
     }
 
+    fn find_tab_item_by_idx(&mut self, target_tab_idx: TabId) -> Option<&UIItem> {
+        self.ui_items.iter().find(|item| match item.item_type {
+            UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) => tab_idx == target_tab_idx,
+            _ => false,
+        })
+    }
+
+    fn drag_reorder_tab(
+        &mut self,
+        mut item: UIItem,
+        tab_idx: TabId,
+        start_event: MouseEvent,
+        event: MouseEvent,
+        context: &dyn WindowOps,
+    ) {
+        if self.is_tear_off(&item, &event) {
+            // On its way out of the window: leave the order alone.
+            self.dragging.replace((item, event));
+            context.set_cursor(Some(CursorIcon::Grabbing));
+            context.invalidate();
+            return;
+        }
+
+        let current_x = event.coords.x;
+        let drag_right = current_x.saturating_sub(start_event.coords.x) > 0;
+        let delta = if drag_right { 1 } else { -1 };
+
+        let next_tab_idx = tab_idx.saturating_add_signed(delta);
+        if let Some(next_tab) = self.find_tab_item_by_idx(next_tab_idx) {
+            let next_tab_midpoint = next_tab.x.saturating_add(next_tab.width / 2) as isize;
+            let over_threshold = (drag_right && current_x > next_tab_midpoint)
+                || (!drag_right && current_x < next_tab_midpoint);
+            if over_threshold {
+                if let Ok(_) = self.move_tab_relative(delta) {
+                    if let Some(tab) = self.find_tab_item_by_idx(next_tab_idx) {
+                        // Ensure we have updated tab index
+                        item = tab.clone();
+                    }
+                }
+            }
+        }
+
+        // We are only interested in the moment to moment direction of dragging; not
+        // the overall (from first click that initiated drag), so we always replace
+        // the start_event.
+        self.dragging.replace((item, event));
+        // The floating drag preview tracks the live cursor position, so
+        // every move needs a repaint, not just moves that trigger a swap.
+        context.invalidate();
+    }
+
+    /// Whether letting go of the dragged tab here moves it to a new window:
+    /// outside this window, or well clear of the tab bar. The second is for a
+    /// maximized window, which may have no outside to drag to.
+    fn is_tear_off(&self, item: &UIItem, event: &MouseEvent) -> bool {
+        let (x, y) = (event.coords.x, event.coords.y);
+        let clearance = 2 * item.height as isize;
+        x < 0
+            || y < 0
+            || x >= self.dimensions.pixel_width as isize
+            || y >= self.dimensions.pixel_height as isize
+            || y < item.y as isize - clearance
+            || y > (item.y + item.height) as isize + clearance
+    }
+
+    /// Move a tab, with all of its panes, to a new window.
+    fn tear_off_tab(&mut self, tab_idx: usize) {
+        let mux = Mux::get();
+        let src_window_id = self.mux_window_id;
+        let (tab, workspace) = match mux.get_window(src_window_id) {
+            // The only tab already has a window to itself.
+            Some(window) if window.count_tabs() > 1 => match window.get_tab_at_idx(tab_idx) {
+                Some(tab) => (Arc::clone(tab), window.get_workspace().to_string()),
+                None => return,
+            },
+            _ => return,
+        };
+
+        let panes = tab.iter_panes_ignoring_zoom();
+        let remote = panes.iter().any(|pos| {
+            mux.get_domain(pos.pane.domain_id())
+                .map(|domain| domain.detachable())
+                .unwrap_or(true)
+        });
+
+        if !remote {
+            if let Some(mut window) = mux.get_window_mut(src_window_id) {
+                window.remove_tab_id(tab.tab_id());
+            }
+            // Announces the window when dropped, by when it has its tab.
+            let window_id = mux.new_empty_window(Some(workspace), None);
+            if let Err(err) = mux.add_tab_to_window(&tab, *window_id) {
+                log::error!("Failed to move tab to a new window: {err:#}");
+            }
+            return;
+        }
+
+        // A mux server owns this tab and has to make the move, and the only
+        // request it has for that takes a single pane.
+        if panes.len() != 1 {
+            log::warn!("Not moving a tab with splits to a new window: a mux server owns it");
+            return;
+        }
+        let pane_id = panes[0].pane.pane_id();
+        promise::spawn::spawn(async move {
+            if let Err(err) = Mux::get()
+                .move_pane_to_new_tab(pane_id, None, Some(workspace))
+                .await
+            {
+                log::error!("Failed to move tab to a new window: {err:#}");
+            }
+        })
+        .detach();
+    }
+
     fn drag_ui_item(
         &mut self,
         item: UIItem,
@@ -347,6 +472,9 @@ impl super::TermWindow {
             }
             UIItemType::ScrollThumb => {
                 self.drag_scroll_thumb(item, start_event, event, context);
+            }
+            UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) => {
+                self.drag_reorder_tab(item, tab_idx, start_event, event, context);
             }
             _ => {
                 log::error!("drag not implemented for {:?}", item);
@@ -364,8 +492,8 @@ impl super::TermWindow {
     ) {
         self.last_ui_item.replace(item.clone());
         match item.item_type {
-            UIItemType::TabBar(item) => {
-                self.mouse_event_tab_bar(item, event, context);
+            UIItemType::TabBar(tab_bar_item) => {
+                self.mouse_event_tab_bar(item, tab_bar_item, event, context);
             }
             UIItemType::AboveScrollThumb => {
                 self.mouse_event_above_scroll_thumb(item, pane, event, context);
@@ -455,14 +583,18 @@ impl super::TermWindow {
 
     pub fn mouse_event_tab_bar(
         &mut self,
-        item: TabBarItem,
+        item: UIItem,
+        tab_bar_item: TabBarItem,
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
         match event.kind {
-            WMEK::Press(MousePress::Left) => match item {
+            WMEK::Press(MousePress::Left) => match tab_bar_item {
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.activate_tab(tab_idx as isize).ok();
+                    // For reordering tabs
+                    self.dragging_tab_start_offset = Some(event.coords.x - item.x as isize);
+                    self.dragging = Some((item, event));
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
@@ -510,7 +642,7 @@ impl super::TermWindow {
                     }
                 }
             },
-            WMEK::Press(MousePress::Middle) => match item {
+            WMEK::Press(MousePress::Middle) => match tab_bar_item {
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.close_specific_tab(tab_idx, true);
                 }
@@ -522,7 +654,7 @@ impl super::TermWindow {
                 | TabBarItem::RightStatus
                 | TabBarItem::WindowButton(_) => {}
             },
-            WMEK::Press(MousePress::Right) => match item {
+            WMEK::Press(MousePress::Right) => match tab_bar_item {
                 TabBarItem::Tab { .. } => {
                     self.show_tab_navigator();
                 }
@@ -534,7 +666,7 @@ impl super::TermWindow {
                 | TabBarItem::RightStatus
                 | TabBarItem::WindowButton(_) => {}
             },
-            WMEK::Move => match item {
+            WMEK::Move => match tab_bar_item {
                 TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
                     context.set_window_drag_position(event.screen_coords);
                 }
@@ -552,7 +684,7 @@ impl super::TermWindow {
                 | TabBarItem::Tab { .. }
                 | TabBarItem::NewTabButton { .. } => {}
             },
-            WMEK::VertWheel(n) => {
+            WMEK::VertScrollLines(n) => {
                 if self.config.mouse_wheel_scrolls_tabs {
                     self.activate_tab_relative(if n < 1 { 1 } else { -1 }, true)
                         .ok();
@@ -695,8 +827,8 @@ impl super::TermWindow {
                                 context.invalidate();
                             }
                         }
-                        WMEK::Release(_) | WMEK::HorzWheel(_) => {}
-                        WMEK::VertWheel(_) => {
+                        WMEK::Release(_) | WMEK::HorzScrollCols(_) => {}
+                        WMEK::VertScrollLines(_) => {
                             // Let wheel events route to the hovered pane,
                             // even if it doesn't have focus
                             pane = Arc::clone(&pos.pane);
@@ -755,7 +887,10 @@ impl super::TermWindow {
         }
 
         let allow_action = if self.is_click_to_focus_window || !is_focused {
-            matches!(&event.kind, WMEK::VertWheel(_) | WMEK::HorzWheel(_))
+            matches!(
+                &event.kind,
+                WMEK::VertScrollLines(_) | WMEK::HorzScrollCols(_)
+            )
         } else {
             true
         };
@@ -890,26 +1025,28 @@ impl super::TermWindow {
                     None
                 }
             }
-            WMEK::VertWheel(amount) => Some(match *amount {
+            WMEK::VertScrollLines(amount) => Some(match *amount {
                 0 => return,
                 1.. => MouseEventTrigger::Down {
                     streak: 1,
-                    button: MouseButton::WheelUp(*amount as usize),
+                    button: MouseButton::WheelUp(amount.unsigned_abs() as usize),
                 },
+                // Wheel buttons take a magnitude; the sign only picks the direction.
                 _ => MouseEventTrigger::Down {
                     streak: 1,
-                    button: MouseButton::WheelDown(-amount as usize),
+                    button: MouseButton::WheelDown(amount.unsigned_abs() as usize),
                 },
             }),
-            WMEK::HorzWheel(amount) => Some(match *amount {
+            WMEK::HorzScrollCols(amount) => Some(match *amount {
                 0 => return,
                 1.. => MouseEventTrigger::Down {
                     streak: 1,
-                    button: MouseButton::WheelLeft(*amount as usize),
+                    button: MouseButton::WheelLeft(amount.unsigned_abs() as usize),
                 },
+                // Wheel buttons take a magnitude; the sign only picks the direction.
                 _ => MouseEventTrigger::Down {
                     streak: 1,
-                    button: MouseButton::WheelRight(-amount as usize),
+                    button: MouseButton::WheelRight(amount.unsigned_abs() as usize),
                 },
             }),
         };
@@ -991,7 +1128,7 @@ impl super::TermWindow {
         let mouse_event = wezterm_term::MouseEvent {
             kind: match event.kind {
                 WMEK::Move => TMEK::Move,
-                WMEK::VertWheel(_) | WMEK::HorzWheel(_) | WMEK::Press(_) => TMEK::Press,
+                WMEK::VertScrollLines(_) | WMEK::HorzScrollCols(_) | WMEK::Press(_) => TMEK::Press,
                 WMEK::Release(_) => TMEK::Release,
             },
             button: match event.kind {
@@ -1007,18 +1144,18 @@ impl super::TermWindow {
                         TMB::None
                     }
                 }
-                WMEK::VertWheel(amount) => {
+                WMEK::VertScrollLines(amount) => {
                     if amount > 0 {
-                        TMB::WheelUp(amount as usize)
+                        TMB::WheelUp(amount.unsigned_abs() as usize)
                     } else {
-                        TMB::WheelDown((-amount) as usize)
+                        TMB::WheelDown(amount.unsigned_abs() as usize)
                     }
                 }
-                WMEK::HorzWheel(amount) => {
+                WMEK::HorzScrollCols(amount) => {
                     if amount > 0 {
-                        TMB::WheelLeft(amount as usize)
+                        TMB::WheelLeft(amount.unsigned_abs() as usize)
                     } else {
-                        TMB::WheelRight((-amount) as usize)
+                        TMB::WheelRight(amount.unsigned_abs() as usize)
                     }
                 }
             },

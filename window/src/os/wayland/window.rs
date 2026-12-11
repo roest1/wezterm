@@ -292,7 +292,7 @@ impl WaylandWindow {
             .set_window_geometry(x, y, surface_width, surface_height);
         window.commit();
 
-        let pending_mouse = PendingMouse::create(window_id);
+        let pending_mouse = PendingMouse::create(window_id, config.clone());
 
         {
             let surface_to_pending = &mut conn.wayland_state.borrow_mut().surface_to_pending;
@@ -312,8 +312,6 @@ impl WaylandWindow {
             window_state: WindowState::default(),
             last_mouse_coords: Point::new(0, 0),
             mouse_buttons: MouseButtons::NONE,
-            hscroll_remainder: 0.0,
-            vscroll_remainder: 0.0,
 
             modifiers: Modifiers::NONE,
             leds: KeyboardLedStatus::empty(),
@@ -362,6 +360,13 @@ impl WindowOps for WaylandWindow {
     fn show(&self) {
         WaylandConnection::with_window_inner(self.0, |inner| {
             inner.show();
+            Ok(())
+        });
+    }
+
+    fn request_drag_move(&self) {
+        WaylandConnection::with_window_inner(self.0, |inner| {
+            inner.request_drag_move();
             Ok(())
         });
     }
@@ -542,6 +547,92 @@ pub(crate) struct PendingEvent {
     pub(crate) window_state: Option<WindowState>,
 }
 
+/// How far in from a window edge a press resizes the window, in surface units.
+const RESIZE_BORDER: i32 = 5;
+/// How far along an edge from a corner a press resizes both ways.
+const RESIZE_CORNER: i32 = 16;
+
+fn resize_edge(
+    at: Point,
+    width: isize,
+    height: isize,
+    border: isize,
+    corner: isize,
+) -> Option<XdgResizeEdge> {
+    let (x, y) = (at.x, at.y);
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return None;
+    }
+    let on_side = x < border || x >= width - border;
+    let on_top_or_bottom = y < border || y >= height - border;
+    if !on_side && !on_top_or_bottom {
+        return None;
+    }
+    // Along one edge, the other axis only has to be near its corner.
+    let left = x < if on_top_or_bottom { corner } else { border };
+    let right = x >= width - if on_top_or_bottom { corner } else { border };
+    let top = y < if on_side { corner } else { border };
+    let bottom = y >= height - if on_side { corner } else { border };
+    Some(match (left, right, top, bottom) {
+        (true, _, true, _) => XdgResizeEdge::TopLeft,
+        (_, true, true, _) => XdgResizeEdge::TopRight,
+        (true, _, _, true) => XdgResizeEdge::BottomLeft,
+        (_, true, _, true) => XdgResizeEdge::BottomRight,
+        (true, ..) => XdgResizeEdge::Left,
+        (_, true, ..) => XdgResizeEdge::Right,
+        (_, _, true, _) => XdgResizeEdge::Top,
+        _ => XdgResizeEdge::Bottom,
+    })
+}
+
+fn resize_cursor(edge: XdgResizeEdge) -> CursorIcon {
+    match edge {
+        XdgResizeEdge::Top => CursorIcon::NResize,
+        XdgResizeEdge::Bottom => CursorIcon::SResize,
+        XdgResizeEdge::Left => CursorIcon::WResize,
+        XdgResizeEdge::Right => CursorIcon::EResize,
+        XdgResizeEdge::TopLeft => CursorIcon::NwResize,
+        XdgResizeEdge::TopRight => CursorIcon::NeResize,
+        XdgResizeEdge::BottomLeft => CursorIcon::SwResize,
+        XdgResizeEdge::BottomRight => CursorIcon::SeResize,
+        _ => CursorIcon::Default,
+    }
+}
+
+#[cfg(test)]
+mod resize_edge_tests {
+    use super::*;
+
+    fn at(x: isize, y: isize) -> Option<XdgResizeEdge> {
+        resize_edge(Point::new(x, y), 800, 600, 5, 16)
+    }
+
+    #[test]
+    fn edges() {
+        assert_eq!(at(0, 300), Some(XdgResizeEdge::Left));
+        assert_eq!(at(799, 300), Some(XdgResizeEdge::Right));
+        assert_eq!(at(400, 4), Some(XdgResizeEdge::Top));
+        assert_eq!(at(400, 595), Some(XdgResizeEdge::Bottom));
+    }
+
+    #[test]
+    fn corners_reach_along_both_edges() {
+        assert_eq!(at(0, 15), Some(XdgResizeEdge::TopLeft));
+        assert_eq!(at(15, 0), Some(XdgResizeEdge::TopLeft));
+        assert_eq!(at(785, 0), Some(XdgResizeEdge::TopRight));
+        assert_eq!(at(0, 585), Some(XdgResizeEdge::BottomLeft));
+        assert_eq!(at(799, 599), Some(XdgResizeEdge::BottomRight));
+    }
+
+    #[test]
+    fn inside_and_outside_are_not_edges() {
+        assert_eq!(at(5, 300), None);
+        assert_eq!(at(15, 15), None);
+        assert_eq!(at(-1, 300), None);
+        assert_eq!(at(800, 300), None);
+    }
+}
+
 pub(crate) fn read_pipe_with_timeout(mut file: ReadPipe) -> anyhow::Result<String> {
     let mut result = Vec::new();
 
@@ -591,8 +682,6 @@ pub struct WaylandWindowInner {
     window_state: WindowState,
     last_mouse_coords: Point,
     mouse_buttons: MouseButtons,
-    hscroll_remainder: f64,
-    vscroll_remainder: f64,
     modifiers: Modifiers,
     leds: KeyboardLedStatus,
     pub(super) key_repeat: Option<(u32, Arc<Mutex<KeyRepeatState>>)>,
@@ -707,10 +796,6 @@ impl WaylandWindowInner {
         Ok(gl_state)
     }
 
-    fn get_dpi_factor(&self) -> f64 {
-        self.dimensions.dpi_factor()
-    }
-
     fn surface_to_pixels(&self, surface: i32) -> i32 {
         self.dimensions.surface_to_pixels(surface)
     }
@@ -732,6 +817,14 @@ impl WaylandWindowInner {
                 self.surface_to_pixels(y as i32) as isize,
             );
             self.last_mouse_coords = coords;
+
+            // With a button down this is a drag that began inside the window,
+            // such as a selection, so the edges don't count.
+            let edge = if self.mouse_buttons == MouseButtons::NONE {
+                self.resize_edge_at(coords)
+            } else {
+                None
+            };
             let event = MouseEvent {
                 kind: MouseEventKind::Move,
                 coords,
@@ -743,6 +836,10 @@ impl WaylandWindowInner {
                 modifiers: self.modifiers,
             };
             self.events.dispatch(WindowEvent::MouseEvent(event));
+            if let Some(edge) = edge {
+                // After the dispatch, which sets a cursor of its own.
+                self.set_cursor(Some(resize_cursor(edge)));
+            }
             self.refresh_frame();
         }
 
@@ -752,6 +849,18 @@ impl WaylandWindowInner {
                 MousePress::Right => MouseButtons::RIGHT,
                 MousePress::Middle => MouseButtons::MIDDLE,
             };
+
+            if button == MousePress::Left
+                && state == ButtonState::Pressed
+                && self.mouse_buttons == MouseButtons::NONE
+            {
+                if let Some(edge) = self.resize_edge_at(self.last_mouse_coords) {
+                    // The compositor takes the pointer and keeps the release,
+                    // so this press must not reach the terminal either.
+                    self.request_drag_resize(edge);
+                    continue;
+                }
+            }
 
             if state == ButtonState::Pressed {
                 self.mouse_buttons |= button_mask;
@@ -776,49 +885,34 @@ impl WaylandWindowInner {
             self.events.dispatch(WindowEvent::MouseEvent(event));
         }
 
-        if let Some((value_x, value_y)) = PendingMouse::scroll(&pending_mouse) {
-            let factor = self.get_dpi_factor() as f64;
+        let (lines_delta, cols_delta) = PendingMouse::take_scroll(&pending_mouse);
 
-            if value_x.signum() != self.hscroll_remainder.signum() {
-                // reset accumulator when changing scroll direction
-                self.hscroll_remainder = 0.0;
-            }
-            let scaled_x = (value_x * factor) + self.hscroll_remainder;
-            let discrete_x = scaled_x.trunc();
-            self.hscroll_remainder = scaled_x - discrete_x;
-            if discrete_x != 0. {
-                let event = MouseEvent {
-                    kind: MouseEventKind::HorzWheel(-discrete_x as i16),
-                    coords: self.last_mouse_coords,
-                    screen_coords: ScreenPoint::new(
-                        self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
-                        self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
-                    ),
-                    mouse_buttons: self.mouse_buttons,
-                    modifiers: self.modifiers,
-                };
-                self.events.dispatch(WindowEvent::MouseEvent(event));
-            }
+        if cols_delta != 0 {
+            let event = MouseEvent {
+                kind: MouseEventKind::HorzScrollCols(-cols_delta),
+                coords: self.last_mouse_coords,
+                screen_coords: ScreenPoint::new(
+                    self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
+                    self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
+                ),
+                mouse_buttons: self.mouse_buttons,
+                modifiers: self.modifiers,
+            };
+            self.events.dispatch(WindowEvent::MouseEvent(event));
+        }
 
-            if value_y.signum() != self.vscroll_remainder.signum() {
-                self.vscroll_remainder = 0.0;
-            }
-            let scaled_y = (value_y * factor) + self.vscroll_remainder;
-            let discrete_y = scaled_y.trunc();
-            self.vscroll_remainder = scaled_y - discrete_y;
-            if discrete_y != 0. {
-                let event = MouseEvent {
-                    kind: MouseEventKind::VertWheel(-discrete_y as i16),
-                    coords: self.last_mouse_coords,
-                    screen_coords: ScreenPoint::new(
-                        self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
-                        self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
-                    ),
-                    mouse_buttons: self.mouse_buttons,
-                    modifiers: self.modifiers,
-                };
-                self.events.dispatch(WindowEvent::MouseEvent(event));
-            }
+        if lines_delta != 0 {
+            let event = MouseEvent {
+                kind: MouseEventKind::VertScrollLines(-lines_delta),
+                coords: self.last_mouse_coords,
+                screen_coords: ScreenPoint::new(
+                    self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
+                    self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
+                ),
+                mouse_buttons: self.mouse_buttons,
+                modifiers: self.modifiers,
+            };
+            self.events.dispatch(WindowEvent::MouseEvent(event));
         }
 
         if !PendingMouse::in_window(&pending_mouse) {
@@ -1238,6 +1332,79 @@ impl WaylandWindowInner {
         }
     }
 
+    /// Ask the compositor to start an interactive move, using the serial of
+    /// the pointer button press that triggered it (e.g. on the tab bar).
+    fn request_drag_move(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let conn = WaylandConnection::get().unwrap().wayland();
+        let state = conn.wayland_state.borrow();
+        let Some(pointer) = state.pointer.as_ref() else {
+            return;
+        };
+        let pointer_data = pointer.pointer().data::<PointerUserData>().unwrap();
+        let seat = pointer_data.pdata.seat();
+        let serial = pointer_data.state.lock().unwrap().serial;
+        window.move_(seat, serial);
+        drop(state);
+
+        // The compositor owns the pointer from here on and keeps the button
+        // release to itself. Without one we'd think the button is still down
+        // and swallow the next click.
+        self.mouse_buttons -= MouseButtons::LEFT;
+        let coords = self.last_mouse_coords;
+        self.events.dispatch(WindowEvent::MouseEvent(MouseEvent {
+            kind: MouseEventKind::Release(MousePress::Left),
+            coords,
+            screen_coords: ScreenPoint::new(
+                coords.x + self.dimensions.pixel_width as isize,
+                coords.y + self.dimensions.pixel_height as isize,
+            ),
+            mouse_buttons: self.mouse_buttons,
+            modifiers: self.modifiers,
+        }));
+    }
+
+    /// The window edge under `coords`, if pressing there should resize the
+    /// window. Only for a window without a client-side frame, whose borders
+    /// would do this, and only when `window_decorations` has `RESIZE`.
+    fn resize_edge_at(&self, coords: Point) -> Option<XdgResizeEdge> {
+        if !self.window_frame.is_hidden()
+            || !self
+                .config
+                .window_decorations
+                .contains(WindowDecorations::RESIZE)
+            || self.config.window_decorations.contains(WindowDecorations::TITLE)
+            || !self.window_state.can_resize()
+        {
+            return None;
+        }
+        resize_edge(
+            coords,
+            self.dimensions.pixel_width as isize,
+            self.dimensions.pixel_height as isize,
+            self.surface_to_pixels(RESIZE_BORDER) as isize,
+            self.surface_to_pixels(RESIZE_CORNER) as isize,
+        )
+    }
+
+    /// Ask the compositor to start an interactive resize from `edge`.
+    fn request_drag_resize(&self, edge: XdgResizeEdge) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let conn = WaylandConnection::get().unwrap().wayland();
+        let state = conn.wayland_state.borrow();
+        let Some(pointer) = state.pointer.as_ref() else {
+            return;
+        };
+        let pointer_data = pointer.pointer().data::<PointerUserData>().unwrap();
+        let seat = pointer_data.pdata.seat();
+        let serial = pointer_data.state.lock().unwrap().serial;
+        window.resize(seat, serial, edge);
+    }
+
     pub(super) fn frame_action(&mut self, pointer: &WlPointer, serial: u32, action: FrameAction) {
         let pointer_data = pointer.data::<PointerUserData>().unwrap();
         let seat = pointer_data.pdata.seat();
@@ -1285,6 +1452,7 @@ impl WaylandWindowInner {
     }
 
     fn config_did_change(&mut self, config: ConfigHandle) {
+        self.pending_mouse.lock().unwrap().config = config.clone();
         self.config = config;
         self.update_window_background_blur();
     }
