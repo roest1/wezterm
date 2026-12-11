@@ -129,11 +129,19 @@ impl super::TermWindow {
                     // Completed a window drag
                     return;
                 }
-                if press == &MousePress::Left && self.dragging.take().is_some() {
-                    // Completed a drag
-                    self.dragging_tab_start_offset = None;
-                    context.invalidate();
-                    return;
+                if press == &MousePress::Left {
+                    if let Some((item, _)) = self.dragging.take() {
+                        // Completed a drag
+                        self.dragging_tab_start_offset = None;
+                        if let UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) = item.item_type
+                        {
+                            if self.is_tear_off(&item, &event) {
+                                self.tear_off_tab(tab_idx);
+                            }
+                        }
+                        context.invalidate();
+                        return;
+                    }
                 }
             }
 
@@ -349,6 +357,14 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
+        if self.is_tear_off(&item, &event) {
+            // On its way out of the window: leave the order alone.
+            self.dragging.replace((item, event));
+            context.set_cursor(Some(CursorIcon::Grabbing));
+            context.invalidate();
+            return;
+        }
+
         let current_x = event.coords.x;
         let drag_right = current_x.saturating_sub(start_event.coords.x) > 0;
         let delta = if drag_right { 1 } else { -1 };
@@ -375,6 +391,70 @@ impl super::TermWindow {
         // The floating drag preview tracks the live cursor position, so
         // every move needs a repaint, not just moves that trigger a swap.
         context.invalidate();
+    }
+
+    /// Whether letting go of the dragged tab here moves it to a new window:
+    /// outside this window, or well clear of the tab bar. The second is for a
+    /// maximized window, which may have no outside to drag to.
+    fn is_tear_off(&self, item: &UIItem, event: &MouseEvent) -> bool {
+        let (x, y) = (event.coords.x, event.coords.y);
+        let clearance = 2 * item.height as isize;
+        x < 0
+            || y < 0
+            || x >= self.dimensions.pixel_width as isize
+            || y >= self.dimensions.pixel_height as isize
+            || y < item.y as isize - clearance
+            || y > (item.y + item.height) as isize + clearance
+    }
+
+    /// Move a tab, with all of its panes, to a new window.
+    fn tear_off_tab(&mut self, tab_idx: usize) {
+        let mux = Mux::get();
+        let src_window_id = self.mux_window_id;
+        let (tab, workspace) = match mux.get_window(src_window_id) {
+            // The only tab already has a window to itself.
+            Some(window) if window.count_tabs() > 1 => match window.get_tab_at_idx(tab_idx) {
+                Some(tab) => (Arc::clone(tab), window.get_workspace().to_string()),
+                None => return,
+            },
+            _ => return,
+        };
+
+        let panes = tab.iter_panes_ignoring_zoom();
+        let remote = panes.iter().any(|pos| {
+            mux.get_domain(pos.pane.domain_id())
+                .map(|domain| domain.detachable())
+                .unwrap_or(true)
+        });
+
+        if !remote {
+            if let Some(mut window) = mux.get_window_mut(src_window_id) {
+                window.remove_tab_id(tab.tab_id());
+            }
+            // Announces the window when dropped, by when it has its tab.
+            let window_id = mux.new_empty_window(Some(workspace), None);
+            if let Err(err) = mux.add_tab_to_window(&tab, *window_id) {
+                log::error!("Failed to move tab to a new window: {err:#}");
+            }
+            return;
+        }
+
+        // A mux server owns this tab and has to make the move, and the only
+        // request it has for that takes a single pane.
+        if panes.len() != 1 {
+            log::warn!("Not moving a tab with splits to a new window: a mux server owns it");
+            return;
+        }
+        let pane_id = panes[0].pane.pane_id();
+        promise::spawn::spawn(async move {
+            if let Err(err) = Mux::get()
+                .move_pane_to_new_tab(pane_id, None, Some(workspace))
+                .await
+            {
+                log::error!("Failed to move tab to a new window: {err:#}");
+            }
+        })
+        .detach();
     }
 
     fn drag_ui_item(
