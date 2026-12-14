@@ -1377,8 +1377,8 @@ impl WindowInner {
     }
 
     fn set_resize_increments(&self, incr: ResizeIncrement) {
-        let min_width = incr.base_width + incr.x;
-        let min_height = incr.base_height + incr.y;
+        let min_width = incr.min_width;
+        let min_height = incr.min_height;
         unsafe {
             self.window
                 .setResizeIncrements_(NSSize::new(incr.x.into(), incr.y.into()));

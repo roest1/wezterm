@@ -1,26 +1,29 @@
-# Weekly check that this fork's two branches are on top of wezterm main:
-#   daily    main + the window and tab patches. The terminal I use.
-#   shaders  daily + the shader PR.
-# A red run means something needs you; its summary says what:
-#   - main moved on: a "Merge wezterm main" PR is open on `daily`. Merge it
-#     with a merge commit and rebuild.
-#   - daily moved on: the same for `shaders`, with a "Merge daily" PR.
+# Daily: keeps this fork's two branches on top of wezterm main.
+#   daily    main + the changes listed in .github/README.md. Packaged in
+#            COPR by copr.yml.
+#   shaders  daily + the shader PR. Not packaged.
+# A merge that is clean, builds and passes the tests is pushed to the branch
+# as it is, and daily is then built in COPR. A red run means something needs
+# you; its summary says what:
+#   - a merge conflicts outside Cargo.lock: merge it by hand.
+#   - the merged branch does not build, or its tests fail: fix it there.
 #   - a PR we carry has new commits: review them before merging them in, then
 #     update its reviewed head below.
 #   - a PR we carry was merged upstream: merging main brings in their version;
-#     take its line out of CARRIED below.
-#   - a merge conflicts outside Cargo.lock: merge it by hand.
-# Scheduled workflows run only from the default branch, so this file lives there.
+#     take its line out of CARRIED below and its row out of .github/README.md.
+#   - daily has nothing that wezterm main lacks: go back to WezTerm's own
+#     build, as .github/README.md says.
+# Scheduled workflows run only from the default branch; this file is the
+# same on both branches.
 name: fork-sync
 
 on:
   schedule:
-    - cron: "17 13 * * 1" # Mondays, 13:17 UTC
+    - cron: "17 6 * * *" # daily, 06:17 UTC
   workflow_dispatch:
 
 permissions:
   contents: write
-  pull-requests: write
   actions: write
 
 concurrency:
@@ -32,6 +35,8 @@ defaults:
 
 env:
   GH_TOKEN: ${{ github.token }}
+  # Files only this fork has, left out when comparing daily with main.
+  FORK_ONLY: .github/README.md .github/workflows/fork-sync.yml .github/workflows/copr.yml
 
 jobs:
   sync:
@@ -57,7 +62,6 @@ jobs:
               8076:e166d5eb501a4bc022ab851f9a849711c189665f
     env:
       BRANCH: ${{ matrix.branch }}
-      SYNC_BRANCH: auto/sync-${{ matrix.branch }}
       FROM: ${{ matrix.from }}
       FROM_NAME: ${{ matrix.from_name }}
       CARRIED: ${{ matrix.carried }}
@@ -65,12 +69,12 @@ jobs:
     timeout-minutes: 120
     steps:
       # The fork inherits wezterm's own CI; some of it has no repository
-      # guard and would run here. Turn off everything but this file, every
-      # week, so workflows added upstream get turned off too.
+      # guard and would run here. Turn off everything but this fork's own
+      # workflows, every run, so workflows added upstream get turned off too.
       - name: Keep wezterm's own workflows off
         run: |
           gh workflow list --repo "$GITHUB_REPOSITORY" --all --limit 200 --json id,path,state \
-            --jq '.[] | select(.state == "active" and .path != ".github/workflows/fork-sync.yml") | .id' |
+            --jq '.[] | select(.state == "active" and (.path | IN(".github/workflows/fork-sync.yml", ".github/workflows/copr.yml") | not)) | .id' |
           while read -r id; do gh workflow disable "$id" --repo "$GITHUB_REPOSITORY"; done
 
       - uses: actions/checkout@v5
@@ -78,7 +82,7 @@ jobs:
           ref: ${{ env.BRANCH }}
           fetch-depth: 0
 
-      - name: Merge wezterm main
+      - name: Merge ${{ matrix.from_name }}
         id: merge
         run: |
           fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
@@ -92,7 +96,6 @@ jobs:
             echo "uptodate=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git checkout -b "$SYNC_BRANCH"
           if ! git merge --no-edit -m "Merge $FROM_NAME (${main:0:7})" "$main"; then
             others=$(git diff --name-only --diff-filter=U | grep -vx Cargo.lock | tr '\n' ' ' || true)
             [ -z "$others" ] || fail "Merging $FROM_NAME (${main:0:7}) into $BRANCH conflicts outside Cargo.lock: $others. Merge it by hand."
@@ -107,9 +110,13 @@ jobs:
         if: steps.merge.outputs.uptodate != 'true'
         uses: dtolnay/rust-toolchain@stable
 
+      # get-deps installs without refreshing the package index first, and a
+      # runner image's index can be older than its mirror: a 404 on a package.
       - name: Install build dependencies
         if: steps.merge.outputs.uptodate != 'true'
-        run: sudo env CI=yes PATH="$PATH" ./get-deps
+        run: |
+          sudo apt-get update -q
+          sudo env CI=yes PATH="$PATH" ./get-deps
 
       # Debug build of the crates the patches change. The shader tests that
       # need a GPU skip themselves without one.
@@ -117,7 +124,7 @@ jobs:
         if: steps.merge.outputs.uptodate != 'true'
         run: cargo test -p wezterm-gui -p config -p window -p mux --features window/wayland
 
-      - name: Open the merge PR
+      - name: Push the merge
         if: steps.merge.outputs.uptodate != 'true'
         env:
           MAIN: ${{ steps.merge.outputs.main }}
@@ -125,17 +132,28 @@ jobs:
           if ! git diff --quiet -- Cargo.lock; then
             git commit -m "Cargo.lock after merging $FROM_NAME" -- Cargo.lock
           fi
-          git push --force origin "$SYNC_BRANCH"
-          url=$(gh pr list --head "$SYNC_BRANCH" --base "$BRANCH" --state open --json url --jq '.[0].url // empty')
-          if [ -z "$url" ]; then
-            url=$(gh pr create --base "$BRANCH" --head "$SYNC_BRANCH" \
-              --title "Merge $FROM_NAME ($MAIN) into $BRANCH" \
-              --body "Made by the weekly fork-sync run: $FROM_NAME ($MAIN) merged into \`$BRANCH\`; the patched crates build and pass their tests. Merge with a merge commit (squash and rebase are off), then rebuild.")
+          # Not forced: if the branch moved during this run, the push fails
+          # and the next run merges again.
+          git push origin "HEAD:$BRANCH"
+          echo "Merged $FROM_NAME ($MAIN) into $BRANCH; it builds and passes its tests." >> "$GITHUB_STEP_SUMMARY"
+          # A push made with this workflow's token starts no other workflow,
+          # so the COPR build is started by name.
+          if [ "$BRANCH" = daily ]; then
+            gh workflow run copr.yml --repo "$GITHUB_REPOSITORY" --ref daily
+            echo "Started the COPR build of daily." >> "$GITHUB_STEP_SUMMARY"
           fi
-          msg="$BRANCH is behind $FROM_NAME ($MAIN). Merge $url to turn this green."
-          echo "::error::$msg"
-          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-          exit 1
+
+      - name: Check whether daily still differs from wezterm main
+        if: always() && env.BRANCH == 'daily'
+        run: |
+          git fetch --no-tags https://github.com/wezterm/wezterm.git main
+          excludes=()
+          for f in $FORK_ONLY; do excludes+=(":(exclude)$f"); done
+          if git diff --quiet FETCH_HEAD HEAD -- . "${excludes[@]}"; then
+            msg="daily has nothing that wezterm main lacks: go back to WezTerm's own build, as .github/README.md says."
+            echo "::error::$msg"; echo "$msg" >> "$GITHUB_STEP_SUMMARY"; exit 1
+          fi
+          echo "daily differs from wezterm main in $(git diff --name-only FETCH_HEAD HEAD -- . "${excludes[@]}" | wc -l) files." >> "$GITHUB_STEP_SUMMARY"
 
       # Last, and even after a failure above: news about a PR must not keep
       # upstream's fixes from being merged.
@@ -149,7 +167,7 @@ jobs:
             info=$(gh api "repos/wezterm/wezterm/pulls/$pr" --jq '"\(.state) \(.merged) \(.head.sha)"')
             read -r state merged head <<< "$info"
             if [ "$merged" = true ]; then
-              note "PR #$pr was merged upstream. Take it out of CARRIED for $BRANCH."
+              note "PR #$pr was merged upstream. Take it out of CARRIED for $BRANCH, and its row out of .github/README.md."
             elif [ "$head" != "$reviewed" ]; then
               note "PR #$pr has new commits (head $head). Review them, merge them into $BRANCH, then update its reviewed head."
             else

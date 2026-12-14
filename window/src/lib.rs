@@ -369,6 +369,9 @@ pub struct ResizeIncrement {
     pub y: u16,
     pub base_width: u16,
     pub base_height: u16,
+    /// The smallest size the window may be given, in pixels.
+    pub min_width: u16,
+    pub min_height: u16,
 }
 
 impl ResizeIncrement {
@@ -379,6 +382,20 @@ impl ResizeIncrement {
             y: 1,
             base_width: 0,
             base_height: 0,
+            min_width: 1,
+            min_height: 1,
+        }
+    }
+
+    /// Resizes in steps of one pixel, as `disabled()` does, but keeps
+    /// this minimum size.
+    pub fn without_steps(self) -> Self {
+        Self {
+            x: 1,
+            y: 1,
+            base_width: 0,
+            base_height: 0,
+            ..self
         }
     }
 }
