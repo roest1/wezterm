@@ -37,6 +37,8 @@ jobs:
           fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           [ -n "$COPR_CONFIG" ] || fail "There is no COPR_CONFIG secret: set it up as .github/README.md says."
           [ -n "$COPR_PROJECT" ] || fail "There is no COPR_PROJECT variable: set it up as .github/README.md says."
+          # COPR's API page shows this placeholder to anyone not logged in to COPR.
+          case "$COPR_CONFIG" in *LOGIN_TO_REVEAL*) fail "COPR_CONFIG was copied from https://copr.fedorainfracloud.org/api/ while logged out: log in to COPR there, then copy it again." ;; esac
           pipx install --quiet copr-cli
           mkdir -p ~/.config
           printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
@@ -44,7 +46,7 @@ jobs:
           if ! copr-cli buildscm --clone-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
               --commit "$GITHUB_SHA" --method make_srpm "$COPR_PROJECT" 2>&1 | tee out; then
             if grep -qi 'expired\|login invalid\|unauthorized' out; then
-              fail "COPR refused the token: it lasts 180 days. Renew it at https://copr.fedorainfracloud.org/api/ and update the COPR_CONFIG secret."
+              fail "COPR refused the token in COPR_CONFIG: it is expired (it lasts 180 days) or was not copied whole. Click Generate a new token at https://copr.fedorainfracloud.org/api/ and copy the whole block into the secret."
             fi
             fail "The COPR build of ${GITHUB_SHA:0:9} failed: $(grep -o 'https://copr[^ ]*/build/[0-9]*' out | head -1)"
           fi
