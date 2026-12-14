@@ -1,0 +1,51 @@
+# Builds daily in COPR, so dnf on my machines gets every change. Runs on a
+# push to daily, and from fork-sync after it merges wezterm main (a push made
+# by a workflow starts no other workflow, so fork-sync starts this one).
+# COPR builds it the way WezTerm's own nightly COPR builds main: from this
+# repository, with .copr/Makefile. Red when the build fails or COPR refuses
+# the token; the summary says which. Setup: .github/README.md.
+name: copr
+
+on:
+  push:
+    branches: [daily]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One build at a time; a newer push waits, and replaces any older one waiting.
+concurrency:
+  group: copr
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    if: github.repository == 'roest1/wezterm'
+    runs-on: ubuntu-24.04
+    # WezTerm's own COPR builds take about half an hour.
+    timeout-minutes: 240
+    steps:
+      - name: Build daily in COPR
+        env:
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+          COPR_PROJECT: ${{ vars.COPR_PROJECT }}
+        run: |
+          fail() { echo "::error::$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [ -n "$COPR_CONFIG" ] || fail "There is no COPR_CONFIG secret: set it up as .github/README.md says."
+          [ -n "$COPR_PROJECT" ] || fail "There is no COPR_PROJECT variable: set it up as .github/README.md says."
+          pipx install --quiet copr-cli
+          mkdir -p ~/.config
+          printf '%s\n' "$COPR_CONFIG" > ~/.config/copr
+          # This exact commit; copr-cli waits for the build and fails with it.
+          if ! copr-cli buildscm --clone-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              --commit "$GITHUB_SHA" --method make_srpm "$COPR_PROJECT" 2>&1 | tee out; then
+            if grep -qi 'expired\|login invalid\|unauthorized' out; then
+              fail "COPR refused the token: it lasts 180 days. Renew it at https://copr.fedorainfracloud.org/api/ and update the COPR_CONFIG secret."
+            fi
+            fail "The COPR build of ${GITHUB_SHA:0:9} failed: $(grep -o 'https://copr[^ ]*/build/[0-9]*' out | head -1)"
+          fi
+          echo "Built ${GITHUB_SHA:0:9} in $COPR_PROJECT." >> "$GITHUB_STEP_SUMMARY"
