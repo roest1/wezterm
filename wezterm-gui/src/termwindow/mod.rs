@@ -868,21 +868,24 @@ impl TermWindow {
                 _ => None,
             };
             myself.config_subscription.replace(config_subscription);
-            if config.use_resize_increments {
-                window.set_resize_increments(
-                    ResizeIncrementCalculator {
-                        x: myself.render_metrics.cell_size.width as u16,
-                        y: myself.render_metrics.cell_size.height as u16,
-                        padding_left: padding_left,
-                        padding_top: padding_top,
-                        padding_right: padding_right,
-                        padding_bottom: padding_bottom,
-                        border: border,
-                        tab_bar_height: tab_bar_height,
-                    }
-                    .into(),
-                );
+            // Always set: it carries the minimum size, which applies whether
+            // or not the window resizes in steps of a cell.
+            let incr: ResizeIncrement = ResizeIncrementCalculator {
+                x: myself.render_metrics.cell_size.width as u16,
+                y: myself.render_metrics.cell_size.height as u16,
+                padding_left: padding_left,
+                padding_top: padding_top,
+                padding_right: padding_right,
+                padding_bottom: padding_bottom,
+                border: border,
+                tab_bar_height: tab_bar_height,
             }
+            .into();
+            window.set_resize_increments(if config.use_resize_increments {
+                incr
+            } else {
+                incr.without_steps()
+            });
 
             if let Some(gl) = gl {
                 myself.gl.replace(Rc::clone(&gl));

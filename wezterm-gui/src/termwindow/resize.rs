@@ -302,10 +302,13 @@ impl super::TermWindow {
         self.invalidate_fancy_tab_bar();
         self.update_title();
 
+        // Always set: it carries the minimum size, which applies whether
+        // or not the window resizes in steps of a cell.
+        let incr: ResizeIncrement = ri_calc.into();
         window.set_resize_increments(if self.config.use_resize_increments {
-            ri_calc.into()
+            incr
         } else {
-            ResizeIncrement::disabled()
+            incr.without_steps()
         });
 
         // Queue up a speculative resize in order to preserve the number of rows+cols

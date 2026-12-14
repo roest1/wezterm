@@ -973,8 +973,8 @@ impl WaylandWindowInner {
                 if self.window_state.can_resize() {
                     self.window_frame.set_resizable(true);
                     if let Some(incr) = self.resize_increments {
-                        let min_width = incr.base_width + incr.x;
-                        let min_height = incr.base_height + incr.y;
+                        let min_width = incr.min_width;
+                        let min_height = incr.min_height;
                         let extra_width = (pixel_width - incr.base_width as i32) % incr.x as i32;
                         let extra_height = (pixel_height - incr.base_height as i32) % incr.y as i32;
                         let desired_pixel_width = max(pixel_width - extra_width, min_width as i32);
@@ -1166,6 +1166,13 @@ impl WaylandWindowInner {
     }
 
     fn set_resize_increments(&mut self, incr: ResizeIncrement) -> anyhow::Result<()> {
+        // The compositor keeps an interactive resize at or above this; the
+        // configure handler clamps to it as well.
+        let min_width = self.pixels_to_surface(incr.min_width.into()).max(1) as u32;
+        let min_height = self.pixels_to_surface(incr.min_height.into()).max(1) as u32;
+        if let Some(window) = self.window.as_ref() {
+            window.set_min_size(Some((min_width, min_height)));
+        }
         self.resize_increments.replace(incr);
         Ok(())
     }
