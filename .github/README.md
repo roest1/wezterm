@@ -14,6 +14,7 @@ request is merged, `main` brings that change in and the row goes.
 | --- | --- | --- | --- |
 | Feature | Reorder tabs by dragging them; the tab bar repaints during the drag and shows the tab floating under the pointer | [wezterm#7926](https://github.com/wezterm/wezterm/pull/7926), on [#6527](https://github.com/wezterm/wezterm/pull/6527) | Open pull request |
 | Feature | Move the window by dragging its tab bar, on Wayland | [wezterm#8295](https://github.com/wezterm/wezterm/pull/8295) | Open pull request |
+| Feature | Draw kitty graphics images placed with Unicode placeholders, which tie a picture to text cells so it scrolls with them. Claude Code sends a mod's pictures this way, once `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` is set | [wezterm#8428](https://github.com/wezterm/wezterm/pull/8428) | Open pull request |
 | Feature | Drag a tab out of the tab bar to move it, splits included, to a new window | [a4aa6c8](https://github.com/roest1/wezterm/commit/a4aa6c850), from the idea in [#7431](https://github.com/wezterm/wezterm/pull/7431) | Not offered |
 | Fix | Wayland: a window without a title bar (`window_decorations = "RESIZE"`) resizes by its edges, which GNOME does not draw for it | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
 | Fix | Wayland: the click after moving the window by its tab bar is no longer swallowed | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
