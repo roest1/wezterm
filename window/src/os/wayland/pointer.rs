@@ -120,8 +120,10 @@ impl PendingMouse {
     pub(super) fn queue(&mut self, evt: &PointerEvent) -> bool {
         match evt.kind {
             PointerEventKind::Enter { .. } => {
+                let changed = !self.in_window || self.surface_coords.is_none();
                 self.in_window = true;
-                false
+                self.surface_coords.replace(evt.position);
+                changed
             }
             PointerEventKind::Leave { .. } => {
                 let changed = self.in_window;

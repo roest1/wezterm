@@ -139,6 +139,7 @@ impl super::TermWindow {
                                 self.tear_off_tab(tab_idx);
                             }
                         }
+                        context.set_cursor(Some(CursorIcon::Default));
                         context.invalidate();
                         return;
                     }
@@ -190,8 +191,15 @@ impl super::TermWindow {
                 }
 
                 if let Some((item, start_event)) = self.dragging.take() {
-                    self.drag_ui_item(item, start_event, x, y, event, context);
-                    return;
+                    if event.mouse_buttons.contains(WMB::LEFT) {
+                        self.drag_ui_item(item, start_event, x, y, event, context);
+                        return;
+                    }
+                    // Button was released while the compositor held focus
+                    // (e.g. Wayland pointer leave mid-drag); cancel cleanly.
+                    self.dragging_tab_start_offset = None;
+                    context.set_cursor(Some(CursorIcon::Default));
+                    context.invalidate();
                 }
             }
             _ => {}
@@ -388,6 +396,8 @@ impl super::TermWindow {
         // the overall (from first click that initiated drag), so we always replace
         // the start_event.
         self.dragging.replace((item, event));
+        // Clear any Grabbing cursor set while the pointer was in the tear-off zone.
+        context.set_cursor(Some(CursorIcon::Default));
         // The floating drag preview tracks the live cursor position, so
         // every move needs a repaint, not just moves that trigger a swap.
         context.invalidate();
