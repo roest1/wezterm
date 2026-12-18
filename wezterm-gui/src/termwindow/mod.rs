@@ -83,6 +83,7 @@ pub mod render;
 pub mod resize;
 mod selection;
 pub mod spawn;
+mod tabdrag;
 pub mod webgpu;
 use crate::spawn::SpawnWhere;
 use prevcursor::PrevCursorPos;
@@ -448,6 +449,11 @@ pub struct TermWindow {
     /// captured at the start of a tab-bar drag so the floating preview
     /// tracks the cursor without snapping.
     dragging_tab_start_offset: Option<isize>,
+    /// Set while this window is the small box of a tab being dragged out
+    /// of another window's tab bar.
+    tab_box: Option<tabdrag::TabBox>,
+    /// Where a tab being dragged over this window would land in its tab bar.
+    tab_drop_hover: Option<tabdrag::TabDropHover>,
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
 
@@ -796,6 +802,8 @@ impl TermWindow {
             ui_items: vec![],
             dragging: None,
             dragging_tab_start_offset: None,
+            tab_box: None,
+            tab_drop_hover: None,
             last_ui_item: None,
             is_click_to_focus_window: false,
             key_table_state: KeyTableState::default(),
@@ -820,14 +828,41 @@ impl TermWindow {
             origin = position.origin;
         }
 
+        // The box of a tab being dragged out of another window starts small
+        // and grows to `dimensions` where it is dropped.
+        let tab_box = Self::tab_box_for_new_window(mux_window_id);
+        let initial_size = match tab_box {
+            Some(((width, height), _)) => {
+                let mut tw = tw.borrow_mut();
+                tw.tab_box = Some(tabdrag::TabBox {
+                    full: dimensions,
+                    growing: false,
+                });
+                tw.dimensions = Dimensions {
+                    pixel_width: width,
+                    pixel_height: height,
+                    dpi,
+                };
+                (width, height)
+            }
+            None => (dimensions.pixel_width, dimensions.pixel_height),
+        };
+
         let geometry = RequestedWindowGeometry {
-            width: Dimension::Pixels(dimensions.pixel_width as f32),
-            height: Dimension::Pixels(dimensions.pixel_height as f32),
+            width: Dimension::Pixels(initial_size.0 as f32),
+            height: Dimension::Pixels(initial_size.1 as f32),
             x,
             y,
             origin,
         };
         log::trace!("{:?}", geometry);
+
+        if let Some((_, (x, y))) = tab_box {
+            // The compositor moves it with the pointer from its first frame.
+            Connection::get()
+                .unwrap()
+                .attach_next_window_to_tab_drag(x, y);
+        }
 
         let window = Window::new_window(
             &get_window_class(),
@@ -894,11 +929,15 @@ impl TermWindow {
                 tab_bar_height: tab_bar_height,
             }
             .into();
-            window.set_resize_increments(if config.use_resize_increments {
-                incr
-            } else {
-                incr.without_steps()
-            });
+            // The box is smaller than the minimum size this carries; it
+            // is set when the box has grown.
+            if myself.tab_box.is_none() {
+                window.set_resize_increments(if config.use_resize_increments {
+                    incr
+                } else {
+                    incr.without_steps()
+                });
+            }
 
             if let Some(gl) = gl {
                 myself.gl.replace(Rc::clone(&gl));
@@ -909,6 +948,12 @@ impl TermWindow {
                 myself.created(RenderContext::WebGpu(Rc::clone(&webgpu)))?;
             }
             myself.load_os_parameters();
+            if myself.tab_box.is_some() {
+                // Nothing resizes the box before it is drawn, which is what
+                // fills in its tab bar otherwise.
+                myself.update_title();
+                myself.invalidate_fancy_tab_bar();
+            }
             window.show();
             myself.subscribe_to_pane_updates();
             myself.emit_window_event("window-config-reloaded", None);
@@ -917,6 +962,11 @@ impl TermWindow {
 
         crate::update::start_update_checker();
         front_end().record_known_window(window, mux_window_id);
+
+        // The drag ended while this box was being made: nobody could tell it.
+        if tabdrag::current().is_none() {
+            tw.borrow_mut().grow_tab_box();
+        }
 
         Ok(())
     }
@@ -1082,6 +1132,22 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::DraggedFile(_) => Ok(true),
+            WindowEvent::TabDragOver(point) => {
+                self.tab_drag_over(point);
+                Ok(true)
+            }
+            WindowEvent::TabDragLeave => {
+                self.tab_drag_left();
+                Ok(true)
+            }
+            WindowEvent::TabDragDropped(point) => {
+                self.tab_drag_dropped(point);
+                Ok(true)
+            }
+            WindowEvent::TabDragEnded => {
+                self.tab_drag_ended();
+                Ok(true)
+            }
         }
     }
 

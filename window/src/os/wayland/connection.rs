@@ -162,6 +162,10 @@ impl ConnectionOps for WaylandConnection {
         "Wayland".to_string()
     }
 
+    fn attach_next_window_to_tab_drag(&self, x_offset: isize, y_offset: isize) {
+        self.wayland_state.borrow_mut().pending_tab_attach = Some((x_offset, y_offset));
+    }
+
     fn terminate_message_loop(&self) {
         log::trace!("Terminating Message Loop");
         *self.should_terminate.borrow_mut() = true;

@@ -126,6 +126,14 @@ impl ConnectionOps for Connection {
         }
     }
 
+    fn attach_next_window_to_tab_drag(&self, x_offset: isize, y_offset: isize) {
+        match self {
+            Self::X11(x) => x.attach_next_window_to_tab_drag(x_offset, y_offset),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(w) => w.attach_next_window_to_tab_drag(x_offset, y_offset),
+        }
+    }
+
     fn terminate_message_loop(&self) {
         match self {
             Self::X11(x) => x.terminate_message_loop(),
@@ -367,6 +375,22 @@ impl WindowOps for Window {
             Self::X11(x) => x.request_drag_move(),
             #[cfg(feature = "wayland")]
             Self::Wayland(w) => w.request_drag_move(),
+        }
+    }
+
+    fn can_tab_drag(&self) -> bool {
+        match self {
+            Self::X11(x) => x.can_tab_drag(),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(w) => w.can_tab_drag(),
+        }
+    }
+
+    fn start_tab_drag(&self, attach_self: Option<(isize, isize)>) {
+        match self {
+            Self::X11(x) => x.start_tab_drag(attach_self),
+            #[cfg(feature = "wayland")]
+            Self::Wayland(w) => w.start_tab_drag(attach_self),
         }
     }
 

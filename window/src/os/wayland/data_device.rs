@@ -11,11 +11,51 @@ use crate::wayland::pointer::PointerUserData;
 use crate::wayland::SurfaceUserData;
 
 use super::copy_and_paste::write_selection_to_pipe;
-use super::drag_and_drop::{DragAndDropSession, WindowAndPipe};
+use super::drag_and_drop::{DragAndDropSession, TabDragEvent, WindowAndPipe};
 use super::state::WaylandState;
+use super::WaylandConnection;
 
 pub(super) const TEXT_MIME_TYPE: &str = "text/plain;charset=utf-8";
 pub(super) const URI_MIME_TYPE: &str = "text/uri-list";
+/// A tab dragged out of a tab bar. Only this process offers or accepts it,
+/// and no data passes through the offer: who is dragging what is known
+/// in-process.
+pub(super) const TAB_MIME_TYPE: &str = "application/x-wezterm-tab";
+
+/// Hand a tab-drag event to a window, after the Wayland event that caused
+/// it has been handled: its handler may call back into the connection.
+fn dispatch_tab_drag(window_id: usize, event: TabDragEvent, position: (f64, f64)) {
+    WaylandConnection::with_window_inner(window_id, move |inner| {
+        inner.dispatch_tab_drag(event, position);
+        Ok(())
+    });
+}
+
+impl WaylandState {
+    /// The tab drag is over: tell every window.
+    fn end_tab_drag(&mut self) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        drag.toplevel_drag.destroy();
+        // Dropping the source destroys it.
+        drop(drag.source);
+        let window_ids: Vec<usize> = self.windows.borrow().keys().copied().collect();
+        for window_id in window_ids {
+            dispatch_tab_drag(window_id, TabDragEvent::Ended, (0., 0.));
+        }
+    }
+
+    fn is_tab_drag_source(
+        &self,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
+    ) -> bool {
+        self.tab_drag
+            .as_ref()
+            .map(|drag| drag.source.inner() == source)
+            .unwrap_or(false)
+    }
+}
 
 impl DataDeviceHandler for WaylandState {
     fn enter(
@@ -45,15 +85,25 @@ impl DataDeviceHandler for WaylandState {
             None => return,
         };
 
-        drag_offer.with_mime_types(|mime_types| {
-            log::trace!("Data offer mime_types: {:?}", mime_types);
+        let is_tab = self.tab_drag.is_some()
+            && drag_offer
+                .with_mime_types(|mime_types| mime_types.iter().any(|s| s == TAB_MIME_TYPE));
 
-            if let Some(mime) = mime_types.iter().find(|s| *s == URI_MIME_TYPE) {
-                drag_offer.accept_mime_type(*self.last_serial.borrow(), Some(mime.clone()));
-            }
-        });
+        if is_tab {
+            drag_offer.accept_mime_type(drag_offer.serial, Some(TAB_MIME_TYPE.to_string()));
+            drag_offer.set_actions(DndAction::Move, DndAction::Move);
+        } else {
+            drag_offer.with_mime_types(|mime_types| {
+                log::trace!("Data offer mime_types: {:?}", mime_types);
 
-        drag_offer.set_actions(DndAction::None | DndAction::Copy, DndAction::None);
+                if let Some(mime) = mime_types.iter().find(|s| *s == URI_MIME_TYPE) {
+                    drag_offer.accept_mime_type(*self.last_serial.borrow(), Some(mime.clone()));
+                }
+            });
+
+            drag_offer.set_actions(DndAction::None | DndAction::Copy, DndAction::None);
+        }
+        let position = (drag_offer.x, drag_offer.y);
 
         let pointer = self.pointer.as_mut().unwrap();
         let mut pstate = pointer
@@ -67,8 +117,14 @@ impl DataDeviceHandler for WaylandState {
         pstate.drag_and_drop_session = Some(DragAndDropSession {
             window_id,
             drag_offer,
+            is_tab,
+            position,
         });
         log::trace!("DnD: session started for window_id={}", window_id);
+        drop(pstate);
+        if is_tab {
+            dispatch_tab_drag(window_id, TabDragEvent::Over, position);
+        }
     }
 
     fn leave(
@@ -88,6 +144,9 @@ impl DataDeviceHandler for WaylandState {
         if let Some(session) = pstate.drag_and_drop_session.take() {
             session.drag_offer.destroy();
             log::trace!("DnD: session ended for window_id={}", session.window_id);
+            if session.is_tab {
+                dispatch_tab_drag(session.window_id, TabDragEvent::Leave, session.position);
+            }
         }
     }
 
@@ -96,9 +155,25 @@ impl DataDeviceHandler for WaylandState {
         _conn: &wayland_client::Connection,
         _qh: &wayland_client::QueueHandle<Self>,
         _data_device: &WlDataDevice,
-        _x: f64,
-        _y: f64,
+        x: f64,
+        y: f64,
     ) {
+        let Some(pointer) = self.pointer.as_mut() else {
+            return;
+        };
+        let mut pstate = pointer
+            .pointer()
+            .data::<PointerUserData>()
+            .unwrap()
+            .state
+            .lock()
+            .unwrap();
+        if let Some(session) = pstate.drag_and_drop_session.as_mut() {
+            session.position = (x, y);
+            if session.is_tab {
+                dispatch_tab_drag(session.window_id, TabDragEvent::Over, (x, y));
+            }
+        }
     }
 
     fn selection(
@@ -144,6 +219,18 @@ impl DataDeviceHandler for WaylandState {
             log::warn!("DnD: in drop_performed but no session active");
             return;
         };
+        if dnd_session.is_tab {
+            // Nothing to read: the window it was dropped on takes the tab
+            // from this process. Finishing tells the source it is done.
+            dispatch_tab_drag(
+                dnd_session.window_id,
+                TabDragEvent::Dropped,
+                dnd_session.position,
+            );
+            dnd_session.drag_offer.finish();
+            dnd_session.drag_offer.destroy();
+            return;
+        }
         if let Some(WindowAndPipe { window_id, read }) = dnd_session.create_pipe_for_drop() {
             std::thread::spawn(move || {
                 if let Some(paths) = DragAndDropSession::read_paths_from_pipe(read) {
@@ -212,6 +299,11 @@ impl DataSourceHandler for WaylandState {
         _qh: &wayland_client::QueueHandle<Self>,
         source: &wayland_client::protocol::wl_data_source::WlDataSource,
     ) {
+        if self.is_tab_drag_source(source) {
+            // Dropped where nothing took it, or called off.
+            self.end_tab_drag();
+            return;
+        }
         self.copy_paste_source.take();
         source.destroy();
     }
@@ -228,8 +320,11 @@ impl DataSourceHandler for WaylandState {
         &mut self,
         _conn: &wayland_client::Connection,
         _qh: &wayland_client::QueueHandle<Self>,
-        _source: &wayland_client::protocol::wl_data_source::WlDataSource,
+        source: &wayland_client::protocol::wl_data_source::WlDataSource,
     ) {
+        if self.is_tab_drag_source(source) {
+            self.end_tab_drag();
+        }
     }
 
     fn action(

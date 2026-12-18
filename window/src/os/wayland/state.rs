@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use smithay_client_toolkit::compositor::{CompositorState, SurfaceData};
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
-use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
+use smithay_client_toolkit::data_device_manager::data_source::{CopyPasteSource, DragSource};
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -32,6 +32,8 @@ use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{delegate_dispatch, Connection, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1;
+use wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
@@ -92,6 +94,22 @@ pub(super) struct WaylandState {
     pub(super) kde_blur_manager: Option<OrgKdeKwinBlurManager>,
     pub(super) ext_background_effect_manager: Option<ExtBackgroundEffectManagerV1>,
     pub(super) ext_background_effect_can_blur: bool,
+
+    /// Lets a window follow a drag and drop: how a dragged tab becomes a
+    /// window. None if the compositor lacks xdg_toplevel_drag_v1.
+    pub(super) toplevel_drag_manager: Option<XdgToplevelDragManagerV1>,
+    /// The tab drag this process is running, if any.
+    pub(super) tab_drag: Option<TabDragSource>,
+    /// Where the pointer sits in the next window made, which is to follow
+    /// the tab drag.
+    pub(super) pending_tab_attach: Option<(isize, isize)>,
+}
+
+/// A tab drag in progress: the drag and drop source and the request that
+/// lets a window ride along with it.
+pub(super) struct TabDragSource {
+    pub(super) source: DragSource,
+    pub(super) toplevel_drag: XdgToplevelDragV1,
 }
 
 impl WaylandState {
@@ -142,6 +160,9 @@ impl WaylandState {
             kde_blur_manager,
             ext_background_effect_manager,
             ext_background_effect_can_blur: false,
+            toplevel_drag_manager: globals.bind(qh, 1..=1, ()).ok(),
+            tab_drag: None,
+            pending_tab_attach: None,
         };
         Ok(wayland_state)
     }
@@ -200,6 +221,9 @@ delegate_primary_selection!(WaylandState);
 
 delegate_dispatch!(WaylandState: [ZwpTextInputManagerV3: GlobalData] => TextInputState);
 delegate_dispatch!(WaylandState: [ZwpTextInputV3: TextInputData] => TextInputState);
+
+wayland_client::delegate_noop!(WaylandState: XdgToplevelDragManagerV1);
+wayland_client::delegate_noop!(WaylandState: XdgToplevelDragV1);
 
 delegate_dispatch!(WaylandState: [ZwlrOutputManagerV1: GlobalData] => OutputManagerState);
 delegate_dispatch!(WaylandState: [ZwlrOutputHeadV1: OutputManagerData] => OutputManagerState);

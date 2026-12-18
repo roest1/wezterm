@@ -205,6 +205,21 @@ pub enum WindowEvent {
     // Called when text is dropped into the window
     DroppedString(String),
 
+    /// A tab being dragged by this process (see
+    /// `WindowOps::start_tab_drag`) is over this window, at these
+    /// coordinates in pixels.
+    TabDragOver(Point),
+
+    /// The tab drag left this window without being dropped on it.
+    TabDragLeave,
+
+    /// The tab drag was dropped on this window, at these coordinates in
+    /// pixels.
+    TabDragDropped(Point),
+
+    /// The tab drag is over, wherever it ended. Sent to every window.
+    TabDragEnded,
+
     /// Called by menubar dispatching stuff on some systems
     PerformKeyAssignment(config::keyassignment::KeyAssignment),
 
@@ -284,6 +299,20 @@ pub trait WindowOps {
     /// This is only implemented on backends that handle
     /// window movement on the server side (Wayland).
     fn request_drag_move(&self) {}
+
+    /// Whether `start_tab_drag` can work here: the windowing system lets
+    /// a window ride along with a drag and drop (Wayland, with
+    /// `xdg_toplevel_drag_v1`).
+    fn can_tab_drag(&self) -> bool {
+        false
+    }
+
+    /// Turn the pointer drag in progress on this window into a drag and
+    /// drop of a tab, which other windows of this process can accept.
+    /// Their `TabDragOver`/`TabDragDropped` events, and `TabDragEnded`
+    /// to every window, follow from it. With `attach_self`, this window
+    /// follows the pointer, which sits at that offset in it, in pixels.
+    fn start_tab_drag(&self, _attach_self: Option<(isize, isize)>) {}
 
     /// Signal to the windowing system that the mouse is over
     /// a window dragging area.

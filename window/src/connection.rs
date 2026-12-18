@@ -49,6 +49,12 @@ pub trait ConnectionOps {
         func(event);
     }
 
+    /// Have the next window made follow the pointer during the tab drag in
+    /// progress (see `WindowOps::start_tab_drag`), the pointer sitting at
+    /// this offset in it, in pixels. If the drag has ended by then, that
+    /// window gets `WindowEvent::TabDragEnded` instead.
+    fn attach_next_window_to_tab_drag(&self, _x_offset: isize, _y_offset: isize) {}
+
     fn default_dpi(&self) -> f64 {
         crate::DEFAULT_DPI
     }

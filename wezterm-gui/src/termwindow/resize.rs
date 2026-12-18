@@ -140,6 +140,15 @@ impl super::TermWindow {
             scale_changed_cells,
             self.window_state
         );
+        if self.tab_box.is_some() {
+            // A tab's box, being dragged or growing: draw it at this size, but
+            // leave its terminal at the size it grows back to.
+            self.dimensions = *dimensions;
+            self.quad_generation += 1;
+            self.invalidate_fancy_tab_bar();
+            self.update_title();
+            return;
+        }
         let saved_dims = self.dimensions;
         self.dimensions = *dimensions;
         self.quad_generation += 1;

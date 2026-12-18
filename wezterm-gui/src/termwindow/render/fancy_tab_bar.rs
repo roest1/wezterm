@@ -537,6 +537,11 @@ impl crate::TermWindow {
 
         if let Some(floating) = self.dragged_tab_preview(computed) {
             self.render_element(&floating, gl_state, None)?;
+        } else if let Some((index, gap)) = self.tab_drop_gap() {
+            // A tab from another window is over this tab bar: make room.
+            let mut spread = computed.clone();
+            shift_tabs_from(&mut spread, index, gap);
+            self.render_element(&spread, gl_state, None)?;
         } else {
             self.render_element(&computed, gl_state, None)?;
         }
@@ -593,6 +598,48 @@ fn translate_dragged_tab(
         }
     }
     false
+}
+
+fn tab_idx_of(computed: &ComputedElement) -> Option<usize> {
+    match &computed.item_type {
+        Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })) => Some(*tab_idx),
+        _ => None,
+    }
+}
+
+/// Moves the tab `first_tab_idx` and everything after it in the row of
+/// tabs (the tabs, their separators, the new-tab button) right by
+/// `delta_x`, opening a gap.
+fn shift_tabs_from(computed: &mut ComputedElement, first_tab_idx: usize, delta_x: f32) {
+    let ComputedElementContent::Children(kids) = &mut computed.content else {
+        return;
+    };
+    if !kids.iter().any(|kid| tab_idx_of(kid).is_some()) {
+        for kid in kids {
+            shift_tabs_from(kid, first_tab_idx, delta_x);
+        }
+        return;
+    }
+    // The row of tabs. The gap opens where that tab starts, or after the
+    // last tab when it would go at the end.
+    let gap_x = kids
+        .iter()
+        .find(|kid| tab_idx_of(kid).map(|idx| idx >= first_tab_idx).unwrap_or(false))
+        .map(|kid| kid.bounds.min_x())
+        .or_else(|| {
+            kids.iter()
+                .filter(|kid| tab_idx_of(kid).is_some())
+                .map(|kid| kid.bounds.max_x())
+                .reduce(f32::max)
+        });
+    let Some(gap_x) = gap_x else {
+        return;
+    };
+    for kid in kids {
+        if kid.bounds.min_x() >= gap_x - 0.5 {
+            kid.translate(euclid::Vector2D::new(delta_x, 0.0));
+        }
+    }
 }
 
 fn make_x_button(

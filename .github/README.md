@@ -15,6 +15,7 @@ request is merged, `main` brings that change in and the row goes.
 | Feature | Reorder tabs by dragging them; the tab bar repaints during the drag and shows the tab floating under the pointer | [wezterm#7926](https://github.com/wezterm/wezterm/pull/7926), on [#6527](https://github.com/wezterm/wezterm/pull/6527) | Open pull request |
 | Feature | Move the window by dragging its tab bar, on Wayland | [wezterm#8295](https://github.com/wezterm/wezterm/pull/8295) | Open pull request |
 | Feature | Drag a tab out of the tab bar to move it, splits included, to a new window | [a4aa6c8](https://github.com/roest1/wezterm/commit/a4aa6c850), from the idea in [#7431](https://github.com/wezterm/wezterm/pull/7431) | Not offered |
+| Feature | Wayland: the dragged-out tab is a small box that follows the pointer and grows into a window where it is dropped, or joins the tab bar it is dropped on, which opens a gap for it; a window's only tab takes the window with it | `tab-drag-box` | Not offered |
 | Fix | Wayland: a window without a title bar (`window_decorations = "RESIZE"`) resizes by its edges, which GNOME does not draw for it | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
 | Fix | Wayland: the click after moving the window by its tab bar is no longer swallowed | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
 | Fix | Wayland: the resize cursor shows on the edges; bottom corners are 16-unit squares for rounded corners, top corners follow the 5-unit edge rim so the first tab stays clickable | [3e0b439](https://github.com/roest1/wezterm/commit/3e0b439a3) | Not offered |
@@ -30,10 +31,16 @@ packaged.
 Expected behavior from Wayland and WezTerm's mux architecture, not bugs in the
 fork:
 
-- **Tearing off a tab on Wayland opens where the compositor places it, not at
-  the drop point.** `xdg_toplevel` does not allow clients to choose global
-  screen coordinates for a new window, so GNOME/Mutter places the detached
-  window using its normal window-placement heuristic.
+- **A torn-off tab follows the pointer only where the compositor offers
+  `xdg_toplevel_drag_v1`** (GNOME 51 does). Elsewhere, and on
+  X11, the tab moves to a new window when the button is let go, and the
+  compositor places that window. Wayland lets no client place its own window.
+- **Escape during a tab drag does not put the tab back.** The compositor tells
+  the source "cancelled" both for Escape and for a drop where nothing took the
+  tab, so both leave the box where it is and grow it into a window.
+- **The box grows right and down from where it was dropped.** A client cannot
+  move its own window on Wayland; GNOME pushes a window that grew off the edge
+  back onto the screen.
 - **Tearing off a multi-pane split tab on a remote/mux domain is skipped.**
   Tabs owned by `wezterm-mux-server` (e.g. `wezterm connect mux`) can only be
   detached via the server's single-pane move RPC; dragging a multi-pane mux tab

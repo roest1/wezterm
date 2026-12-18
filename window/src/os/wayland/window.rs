@@ -83,8 +83,11 @@ impl WaylandDimensions for Dimensions {
     }
 }
 
+use super::data_device::TAB_MIME_TYPE;
+use super::drag_and_drop::TabDragEvent;
 use super::pointer::{PendingMouse, PointerUserData};
-use super::state::WaylandState;
+use super::state::{TabDragSource, WaylandState};
+use wayland_client::protocol::wl_data_device_manager::DndAction;
 
 #[derive(Debug)]
 pub(super) struct KeyRepeatState {
@@ -284,6 +287,28 @@ impl WaylandWindow {
         }
 
         window.set_min_size(Some((32, 32)));
+
+        // A tab's box: the compositor moves it with the drag from the start.
+        // Attached before the first commit, as the protocol's own example
+        // does; GNOME shows nothing for a window attached after it.
+        let missed_tab_drag = {
+            let mut state = conn.wayland_state.borrow_mut();
+            match state.pending_tab_attach.take() {
+                Some((x_offset, y_offset)) => match state.tab_drag.as_ref() {
+                    Some(drag) => {
+                        drag.toplevel_drag.attach(
+                            window.xdg_toplevel(),
+                            dimensions.pixels_to_surface(x_offset as i32),
+                            dimensions.pixels_to_surface(y_offset as i32),
+                        );
+                        false
+                    }
+                    None => true,
+                },
+                None => false,
+            }
+        };
+
         let (x, y) = window_frame.location();
         let surface_width = dimensions.pixels_to_surface(dimensions.pixel_width as i32);
         let surface_height = dimensions.pixels_to_surface(dimensions.pixel_height as i32);
@@ -349,6 +374,14 @@ impl WaylandWindow {
             windows.borrow_mut().insert(window_id, inner.clone());
         };
 
+        if missed_tab_drag {
+            // The drag ended before this window was made.
+            WaylandConnection::with_window_inner(window_id, |inner| {
+                inner.events.dispatch(WindowEvent::TabDragEnded);
+                Ok(())
+            });
+        }
+
         wait_configure.recv().await?;
 
         Ok(window_handle)
@@ -367,6 +400,24 @@ impl WindowOps for WaylandWindow {
     fn request_drag_move(&self) {
         WaylandConnection::with_window_inner(self.0, |inner| {
             inner.request_drag_move();
+            Ok(())
+        });
+    }
+
+    fn can_tab_drag(&self) -> bool {
+        let Some(conn) = WaylandConnection::get() else {
+            return false;
+        };
+        let conn = conn.wayland();
+        let Ok(state) = conn.wayland_state.try_borrow() else {
+            return false;
+        };
+        state.toplevel_drag_manager.is_some() && state.data_device.is_some()
+    }
+
+    fn start_tab_drag(&self, attach_self: Option<(isize, isize)>) {
+        WaylandConnection::with_window_inner(self.0, move |inner| {
+            inner.start_tab_drag(attach_self);
             Ok(())
         });
     }
@@ -1395,6 +1446,79 @@ impl WaylandWindowInner {
             mouse_buttons: self.mouse_buttons,
             modifiers: self.modifiers,
         }));
+    }
+
+    /// Start a drag and drop of a tab from this window, with a toplevel
+    /// drag that a new window can attach itself to. Only while the left
+    /// button is still down: the compositor needs that press's serial.
+    fn start_tab_drag(&mut self, attach_self: Option<(isize, isize)>) {
+        if !self.mouse_buttons.contains(MouseButtons::LEFT) || self.window.is_none() {
+            self.events.dispatch(WindowEvent::TabDragEnded);
+            return;
+        }
+        let conn = WaylandConnection::get().unwrap().wayland();
+        let qh = conn.event_queue.borrow().handle();
+        let mut state = conn.wayland_state.borrow_mut();
+        if state.tab_drag.is_some() {
+            return;
+        }
+        let started = (|| {
+            let manager = state.toplevel_drag_manager.as_ref()?;
+            let device = state.data_device.as_ref()?;
+            let pointer = state.pointer.as_ref()?;
+            let serial = pointer
+                .pointer()
+                .data::<PointerUserData>()?
+                .state
+                .lock()
+                .unwrap()
+                .serial;
+            let source = state.data_device_manager_state.create_drag_and_drop_source(
+                &qh,
+                [TAB_MIME_TYPE],
+                DndAction::Move,
+            );
+            // Before start_drag: the toplevel drag is made from the source
+            // that has not been used yet.
+            let toplevel_drag = manager.get_xdg_toplevel_drag(source.inner(), &qh, ());
+            if let (Some((x, y)), Some(window)) = (attach_self, self.window.as_ref()) {
+                // An existing window is attached before the drag starts.
+                toplevel_drag.attach(
+                    window.xdg_toplevel(),
+                    self.pixels_to_surface(x as i32),
+                    self.pixels_to_surface(y as i32),
+                );
+            }
+            source.start_drag(device, self.surface(), None, serial);
+            Some(TabDragSource {
+                source,
+                toplevel_drag,
+            })
+        })();
+        let Some(drag) = started else {
+            drop(state);
+            self.events.dispatch(WindowEvent::TabDragEnded);
+            return;
+        };
+        state.tab_drag = Some(drag);
+        drop(state);
+        // The compositor owns the pointer until the drop and keeps the
+        // button release to itself.
+        self.mouse_buttons -= MouseButtons::LEFT;
+    }
+
+    pub(super) fn dispatch_tab_drag(&mut self, event: TabDragEvent, position: (f64, f64)) {
+        let point = Point::new(
+            self.surface_to_pixels(position.0 as i32) as isize,
+            self.surface_to_pixels(position.1 as i32) as isize,
+        );
+        let event = match event {
+            TabDragEvent::Over => WindowEvent::TabDragOver(point),
+            TabDragEvent::Leave => WindowEvent::TabDragLeave,
+            TabDragEvent::Dropped => WindowEvent::TabDragDropped(point),
+            TabDragEvent::Ended => WindowEvent::TabDragEnded,
+        };
+        self.events.dispatch(event);
     }
 
     /// The window edge under `coords`, if pressing there should resize the

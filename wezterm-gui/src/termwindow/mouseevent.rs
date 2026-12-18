@@ -365,6 +365,19 @@ impl super::TermWindow {
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
+        // A lone tab takes its window with it once it has clearly moved,
+        // so that a click that wobbles a pixel still only clicks.
+        let moved = self
+            .dragging_tab_start_offset
+            .map(|offset| (event.coords.x - item.x as isize - offset).abs() > 8)
+            .unwrap_or(false)
+            || event.coords.y < item.y as isize - 8
+            || event.coords.y > (item.y + item.height) as isize + 8;
+        if self.is_tear_off(&item, &event) || (moved && self.has_lone_tab()) {
+            if self.begin_tab_drag(&item, tab_idx, context) {
+                return;
+            }
+        }
         if self.is_tear_off(&item, &event) {
             // On its way out of the window: leave the order alone.
             self.dragging.replace((item, event));

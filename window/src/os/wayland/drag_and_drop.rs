@@ -15,6 +15,19 @@ use super::WaylandConnection;
 pub struct DragAndDropSession {
     pub window_id: usize,
     pub drag_offer: DragOffer,
+    /// A tab dragged by this process, not files from elsewhere.
+    pub is_tab: bool,
+    /// Where the pointer last was, in surface coordinates.
+    pub position: (f64, f64),
+}
+
+/// What happened to a tab drag, as one window sees it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TabDragEvent {
+    Over,
+    Leave,
+    Dropped,
+    Ended,
 }
 
 /// A window ID paired with a read pipe for receiving drag-and-drop'ed content data.
