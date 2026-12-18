@@ -1674,7 +1674,14 @@ impl TermWindow {
             window: GuiWin,
             pane: MuxPane,
         ) -> anyhow::Result<()> {
-            let again = if let Some(lua) = lua {
+            // Queued while the window was alive, it can run after its mux
+            // window is gone: a tab dragged into another window takes its
+            // box's with it. The handler could only fail on it.
+            let gone = Mux::get().get_window(window.mux_window_id).is_none();
+            if gone {
+                log::debug!("{name}: window {} is gone", window.mux_window_id);
+            }
+            let again = if let (Some(lua), false) = (lua, gone) {
                 let args = lua.pack_multi((window.clone(), pane))?;
 
                 if let Err(err) = config::lua::emit_event(&lua, (name.clone(), args)).await {
