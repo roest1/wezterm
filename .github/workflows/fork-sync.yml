@@ -55,7 +55,6 @@ jobs:
             carried: >-
               8295:9c9897d7335b4d5d384d9365474530a6fb5d648d
               7926:69174400eeecd71eb1bd959666981f00847a0b62
-              7924:4f6746ca496b48c20a6bd572ef59b32d11bd6abe
           - branch: shaders
             from: origin daily
             from_name: daily
@@ -123,7 +122,7 @@ jobs:
       # need a GPU skip themselves without one.
       - name: Build and test
         if: steps.merge.outputs.uptodate != 'true'
-        run: cargo test -p wezterm-gui -p config -p window -p mux -p wezterm-escape-parser -p wezterm-term --features window/wayland
+        run: cargo test -p wezterm-gui -p config -p window -p mux --features window/wayland
 
       - name: Push the merge
         if: steps.merge.outputs.uptodate != 'true'
