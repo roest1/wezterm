@@ -1,12 +1,13 @@
 use crate::terminalstate::image::*;
-use crate::terminalstate::{ImageAttachParams, PlacementInfo};
-use crate::{StableRowIndex, TerminalState, VisibleRowIndex};
+use crate::terminalstate::{ImageAttachParams, PlacementInfo, ScreenKind};
+use crate::{Line, StableRowIndex, TerminalState, VisibleRowIndex};
 use ::image::{
     DynamicImage, GenericImage, GenericImageView, ImageBuffer, RgbImage, Rgba, RgbaImage,
 };
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use wezterm_cell::color::ColorAttribute;
@@ -84,11 +85,65 @@ fn color_encoded_id(color: ColorAttribute) -> Option<u32> {
 /// A kitty virtual placement (`U=1`): remembers how the image is to be
 /// mapped onto a grid of cells. The image is only displayed where the
 /// application prints placeholder cells referencing it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KittyVirtualPlacement {
     cols: usize,
     rows: usize,
     z_index: i32,
+}
+
+impl KittyVirtualPlacement {
+    /// The tile for the placeholder cell at (row, col) of this placement,
+    /// as its position within the grid that the renderer fits the image
+    /// into. A position outside the grid is kept too: the renderer draws
+    /// nothing there, and it shows if the placement grows to include it.
+    fn tile(&self, row: u32, col: u32) -> (TextureCoordinate, TextureCoordinate) {
+        let cols = self.cols as f32;
+        let rows = self.rows as f32;
+        (
+            TextureCoordinate::new_f32(col as f32 / cols, row as f32 / rows),
+            TextureCoordinate::new_f32((col + 1) as f32 / cols, (row + 1) as f32 / rows),
+        )
+    }
+
+    /// The (row, col) of this placement that a tile was cut for.
+    fn tile_position(&self, tile: &ImageCell) -> (u32, u32) {
+        let row = (tile.top_left().y.into_inner() * self.rows as f32).round() as u32;
+        let col = (tile.top_left().x.into_inner() * self.cols as f32).round() as u32;
+        (row, col)
+    }
+}
+
+/// What the placeholder tile of a cell refers to.
+struct PlaceholderTile {
+    image_id: u32,
+    /// The placement id the placeholder encoded, if any
+    placement_id: Option<u32>,
+    row: u32,
+    col: u32,
+}
+
+/// Find the virtual placement that a placeholder referencing `placement_id`
+/// resolves to, returning its placement id along with it. As in kitty, a
+/// placeholder that encodes a placement id refers to exactly that one, and
+/// one that doesn't refers to any virtual placement of the image: the one
+/// without an id if there is one, else the lowest id, so the choice is
+/// stable.
+fn resolve_virtual_placement(
+    placements: &HashMap<(u32, Option<u32>), KittyVirtualPlacement>,
+    image_id: u32,
+    placement_id: Option<u32>,
+) -> Option<(Option<u32>, KittyVirtualPlacement)> {
+    match placement_id {
+        Some(_) => placements
+            .get(&(image_id, placement_id))
+            .map(|vp| (placement_id, *vp)),
+        None => placements
+            .iter()
+            .filter(|((id, _), _)| *id == image_id)
+            .min_by_key(|((_, pid), _)| *pid)
+            .map(|((_, pid), vp)| (*pid, *vp)),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +154,15 @@ pub struct KittyImageState {
     id_to_data: HashMap<u32, Arc<ImageData>>,
     placements: HashMap<(u32, Option<u32>), PlacementInfo>,
     virtual_placements: HashMap<(u32, Option<u32>), KittyVirtualPlacement>,
+    /// The stable rows that placeholder cells of each image id were
+    /// printed on, per screen, so that updating or removing the image
+    /// reaches them wherever they are now: in scrollback, or on the
+    /// screen that isn't active.
+    placeholder_rows: HashMap<(u32, ScreenKind), Range<StableRowIndex>>,
+    /// Set when a placeholder couldn't be resolved because its image or
+    /// virtual placement doesn't exist yet, so that those arriving doesn't
+    /// have to scan the screen unless there is something to find.
+    unresolved_placeholders: bool,
     used_memory: usize,
 }
 
@@ -180,8 +244,22 @@ impl TerminalState {
             placement,
             verbosity
         );
-        if image_id != 0 && !placement.unicode_placeholder {
-            self.kitty_remove_placement(image_id, placement.placement_id);
+        if image_id != 0 {
+            let placement_id = placement.placement_id;
+            if !placement.unicode_placeholder {
+                self.kitty_remove_regular_placements(image_id, placement_id);
+            }
+            // A placement id names one placement of either kind, as in
+            // kitty, so a put replaces one of the other kind too. A virtual
+            // placement of the same kind is replaced where it is recorded,
+            // so its placeholders can be recut.
+            if placement_id.is_some() {
+                if placement.unicode_placeholder {
+                    self.kitty_remove_regular_placements(image_id, placement_id);
+                } else {
+                    self.kitty_remove_virtual_placements(image_id, placement_id);
+                }
+            }
         }
         let img = Arc::clone(self.kitty_img.id_to_data.get(&image_id).ok_or_else(|| {
             anyhow::anyhow!(
@@ -266,14 +344,15 @@ impl TerminalState {
             rows
         );
 
-        self.kitty_img.virtual_placements.insert(
-            (image_id, placement.placement_id),
-            KittyVirtualPlacement {
-                cols,
-                rows,
-                z_index: placement.z_index.unwrap_or(0),
-            },
-        );
+        let new_placement = KittyVirtualPlacement {
+            cols,
+            rows,
+            z_index: placement.z_index.unwrap_or(0),
+        };
+        let old_placement = self
+            .kitty_img
+            .virtual_placements
+            .insert((image_id, placement.placement_id), new_placement);
         log::trace!(
             "record virtual placement for {} {:?}: {}x{} cells",
             image_id,
@@ -281,6 +360,16 @@ impl TerminalState {
             cols,
             rows
         );
+
+        if let Some(old_placement) = old_placement.filter(|old| *old != new_placement) {
+            self.kitty_rebind_placeholder_tiles(
+                image_id,
+                placement.placement_id,
+                old_placement,
+                new_placement,
+            );
+        }
+        self.kitty_resolve_pending_placeholders();
         Ok(())
     }
 
@@ -302,121 +391,195 @@ impl TerminalState {
             return false;
         }
 
-        // The placeholder carries up to three diacritics:
-        // row, column, and the most significant byte of the image id.
+        // Up to three diacritics follow the placeholder: row, column, and
+        // the most significant byte of the image id. As in kitty, one that
+        // isn't in the table counts as omitted, and any beyond the third
+        // are ignored.
         let mut values = [None; 3];
-        let mut chars = g.chars();
-        chars.next(); // the placeholder char itself
-        for (i, c) in chars.enumerate() {
-            match (i < values.len(), diacritic_value(c)) {
-                (true, Some(v)) => values[i] = Some(v),
-                // Anything else combined with the placeholder isn't a
-                // well formed reference
-                _ => return false,
-            }
+        for (value, c) in values.iter_mut().zip(g.chars().skip(1)) {
+            *value = diacritic_value(c);
         }
 
         // The low 24 bits of the image id travel in the foreground color,
         // the optional high byte in the third diacritic. An optional
         // placement id travels in the underline color.
-        let mut image_id = match color_encoded_id(pen.foreground()) {
+        let id_low = match color_encoded_id(pen.foreground()) {
             Some(id) => id,
             None => return false,
         };
-        if let Some(msb) = values[2] {
-            image_id |= msb << 24;
-        }
         // An underline color of zero means the same as not specifying one
         let placement_id = color_encoded_id(pen.underline_color()).filter(|&id| id != 0);
 
-        let vp = match self
-            .kitty_img
-            .virtual_placements
-            .get(&(image_id, placement_id))
-            .or_else(|| self.kitty_img.virtual_placements.get(&(image_id, None)))
-            .or_else(|| {
-                // A placeholder that doesn't encode a placement id refers
-                // to any virtual placement of the image, as in kitty
-                if placement_id.is_none() {
-                    self.kitty_img
-                        .virtual_placements
-                        .iter()
-                        .filter(|((id, _), _)| *id == image_id)
-                        .min_by_key(|((_, pid), _)| *pid)
-                        .map(|(_, vp)| vp)
-                } else {
-                    None
-                }
-            }) {
-            Some(vp) => *vp,
-            None => return false,
+        // Kitty's rule for runs of placeholders: one continues the
+        // placeholder to its left if both refer to the same image and
+        // placement and the values it does give agree, taking the others
+        // from there. Otherwise, omitted values are 0.
+        let [row, col, id_high] = values;
+        let (row, col, id_high) = match self.kitty_placeholder_to_left(x, y) {
+            Some(left)
+                if left.image_id & 0xff_ffff == id_low
+                    && left.placement_id == placement_id
+                    && row.map_or(true, |row| row == left.row)
+                    && col.map_or(true, |col| col == left.col + 1)
+                    && id_high.map_or(true, |high| high == left.image_id >> 24) =>
+            {
+                (left.row, left.col + 1, left.image_id >> 24)
+            }
+            _ => (row.unwrap_or(0), col.unwrap_or(0), id_high.unwrap_or(0)),
         };
-        let img = match self.kitty_img.id_to_data.get(&image_id) {
-            Some(img) => Arc::clone(img),
-            None => return false,
-        };
+        let image_id = id_low | id_high << 24;
 
-        let (row, col) = match (values[0], values[1]) {
-            (Some(row), Some(col)) => (row, col),
-            (row, col) => {
-                // Omitted diacritics continue from the placeholder cell to
-                // our left, as in kitty
-                match self.kitty_placeholder_to_left(x, y, image_id, vp) {
-                    Some((prev_row, prev_col)) => {
-                        (row.unwrap_or(prev_row), col.unwrap_or(prev_col + 1))
-                    }
-                    None => (row.unwrap_or(0), col.unwrap_or(0)),
-                }
+        let vp =
+            resolve_virtual_placement(&self.kitty_img.virtual_placements, image_id, placement_id)
+                .map(|(_, vp)| vp);
+        let img = self.kitty_img.id_to_data.get(&image_id).map(Arc::clone);
+        let (vp, img) = match (vp, img) {
+            (Some(vp), Some(img)) => (vp, img),
+            _ => {
+                self.kitty_img.unresolved_placeholders = true;
+                return false;
             }
         };
 
         // Blank the cell: the placeholder text must never reach the font
-        // system, and a reference outside the placement grid displays
-        // nothing
+        // system. Its tile keeps its grid position even outside the grid,
+        // as kitty resolves placeholders when rendering and shows them if
+        // the placement grows.
         let mut cell = Cell::new(' ', pen.clone());
+        let (top_left, bottom_right) = vp.tile(row, col);
+        cell.attrs_mut().attach_image(Box::new(
+            ImageCell::with_z_index(
+                top_left,
+                bottom_right,
+                img,
+                vp.z_index,
+                0,
+                0,
+                0,
+                0,
+                Some(image_id),
+                placement_id,
+            )
+            .fit_to_grid(),
+        ));
 
-        if (row as usize) < vp.rows && (col as usize) < vp.cols {
-            let cols = vp.cols as f32;
-            let rows = vp.rows as f32;
-            cell.attrs_mut()
-                .attach_image(Box::new(ImageCell::with_z_index(
-                    TextureCoordinate::new_f32(col as f32 / cols, row as f32 / rows),
-                    TextureCoordinate::new_f32((col + 1) as f32 / cols, (row + 1) as f32 / rows),
-                    img,
-                    vp.z_index,
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(image_id),
-                    placement_id,
-                )));
+        {
+            let row = self.screen().visible_row_to_stable_row(y);
+            let screen = self.screen.active_kind();
+            self.kitty_img
+                .placeholder_rows
+                .entry((image_id, screen))
+                .and_modify(|rows| {
+                    rows.start = rows.start.min(row);
+                    rows.end = rows.end.max(row + 1);
+                })
+                .or_insert(row..row + 1);
         }
 
         self.screen_mut().set_cell(x, y, &cell, seqno);
         true
     }
 
-    /// If the cell to the left of (x, y) displays a tile of the given
-    /// virtual placement, recover its (row, col) from the tile's texture
-    /// coordinates, so that placeholders with omitted diacritics can
-    /// continue from it.
+    /// What the placeholder tile shown by the cell to the left of (x, y)
+    /// refers to, so that a placeholder with omitted values can continue
+    /// from it.
     fn kitty_placeholder_to_left(
         &mut self,
         x: usize,
         y: VisibleRowIndex,
-        image_id: u32,
-        vp: KittyVirtualPlacement,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<PlaceholderTile> {
         if x == 0 {
             return None;
         }
-        let cell = self.screen_mut().get_cell(x - 1, y)?;
-        let images = cell.attrs().images()?;
-        let img = images.iter().find(|img| img.image_id() == Some(image_id))?;
-        let row = (img.top_left().y.into_inner() * vp.rows as f32).round() as u32;
-        let col = (img.top_left().x.into_inner() * vp.cols as f32).round() as u32;
-        Some((row, col))
+        let tile = {
+            let cell = self.screen_mut().get_cell(x - 1, y)?;
+            cell.attrs()
+                .images()?
+                .into_iter()
+                .find(|tile| tile.fits_to_grid())?
+        };
+        let image_id = tile.image_id()?;
+        let (_, vp) = resolve_virtual_placement(
+            &self.kitty_img.virtual_placements,
+            image_id,
+            tile.placement_id(),
+        )?;
+        let (row, col) = vp.tile_position(&tile);
+        Some(PlaceholderTile {
+            image_id,
+            placement_id: tile.placement_id(),
+            row,
+            col,
+        })
+    }
+
+    /// Placeholder text and the graphics commands it refers to can arrive
+    /// in either order, as tmux passthrough delivers them on independent
+    /// paths. Kitty resolves placeholders at render time, so the order
+    /// doesn't matter there; approximate that by resolving the ones still
+    /// on the visible screen once what they were waiting for arrives.
+    fn kitty_resolve_pending_placeholders(&mut self) {
+        // Any that still can't be resolved will set this again
+        if !std::mem::take(&mut self.kitty_img.unresolved_placeholders) {
+            return;
+        }
+        let seqno = self.seqno;
+        let rows = self.screen().physical_rows as VisibleRowIndex;
+        let cols = self.screen().physical_cols;
+        // Left to right, as a placeholder with omitted diacritics
+        // continues from the cell to its left
+        for y in 0..rows {
+            for x in 0..cols {
+                let pending = match self.screen_mut().get_cell(x, y) {
+                    Some(cell) if cell.str().starts_with(KITTY_UNICODE_PLACEHOLDER) => {
+                        Some((cell.str().to_string(), cell.attrs().clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((g, pen)) = pending {
+                    self.kitty_print_unicode_placeholder(x, y, &g, &pen, seqno);
+                }
+            }
+        }
+    }
+
+    /// A client may replace a virtual placement while its placeholders are
+    /// displayed, for example to redraw it at a new size, and won't reprint
+    /// them if they are unchanged text to it. Recut their tiles from the
+    /// new grid.
+    fn kitty_rebind_placeholder_tiles(
+        &mut self,
+        image_id: u32,
+        placement_id: Option<u32>,
+        old: KittyVirtualPlacement,
+        new: KittyVirtualPlacement,
+    ) {
+        let virtual_placements = self.kitty_img.virtual_placements.clone();
+        let is_replaced_tile = |tile: &ImageCell| {
+            tile.fits_to_grid()
+                && tile.image_id() == Some(image_id)
+                && resolve_virtual_placement(&virtual_placements, image_id, tile.placement_id())
+                    .map(|(p, _)| p)
+                    == Some(placement_id)
+        };
+
+        for info in self.kitty_placeholder_extents(image_id) {
+            self.kitty_update_placement_lines(&info, |line| {
+                let mut changed = false;
+                for c in line.cells_mut() {
+                    changed |= c.attrs_mut().update_images(|tile| {
+                        if !is_replaced_tile(tile) {
+                            return false;
+                        }
+                        let (row, col) = old.tile_position(tile);
+                        let (top_left, bottom_right) = new.tile(row, col);
+                        tile.set_tile(top_left, bottom_right, new.z_index);
+                        true
+                    });
+                }
+                changed
+            });
+        }
     }
 
     fn kitty_img_inner(&mut self, img: KittyImage) -> anyhow::Result<()> {
@@ -563,55 +726,153 @@ impl TerminalState {
         Ok(())
     }
 
+    /// Apply `f` to each line a placement covers, on the screen it was
+    /// placed on even if that screen isn't active, and mark the lines
+    /// that `f` reports as changed.
+    fn kitty_update_placement_lines(
+        &mut self,
+        info: &PlacementInfo,
+        mut f: impl FnMut(&mut Line) -> bool,
+    ) {
+        let seqno = self.seqno;
+        let screen = self.screen.by_kind_mut(info.screen);
+        let range =
+            screen.stable_range(&(info.first_row..info.first_row + info.rows as StableRowIndex));
+        for idx in range {
+            let line = screen.line_mut(idx);
+            if f(line) {
+                line.update_last_change_seqno(seqno);
+            }
+        }
+    }
+
+    /// Detach a regular placement from the lines it covers. Placeholder
+    /// tiles of the same image on those lines belong to virtual placements
+    /// and stay.
     fn kitty_remove_placement_from_model(
         &mut self,
         image_id: u32,
         placement_id: Option<u32>,
         info: PlacementInfo,
     ) {
-        let seqno = self.seqno;
-        let screen = self.screen_mut();
-        let range =
-            screen.stable_range(&(info.first_row..info.first_row + info.rows as StableRowIndex));
-        for idx in range {
-            let line = screen.line_mut(idx);
+        self.kitty_update_placement_lines(&info, |line| {
             for c in line.cells_mut() {
-                c.attrs_mut()
-                    .detach_image_with_placement(image_id, placement_id);
+                c.attrs_mut().retain_images(|im| {
+                    im.fits_to_grid() || !im.matches_placement(image_id, placement_id)
+                });
             }
-            line.update_last_change_seqno(seqno);
+            true
+        });
+    }
+
+    /// The extent of the rows that placeholders of an image were printed
+    /// on, one per screen they were printed on.
+    fn kitty_placeholder_extents(&self, image_id: u32) -> Vec<PlacementInfo> {
+        self.kitty_img
+            .placeholder_rows
+            .iter()
+            .filter(|((id, _), _)| *id == image_id)
+            .map(|((_, screen), rows)| PlacementInfo {
+                first_row: rows.start,
+                rows: (rows.end - rows.start) as usize,
+                cols: 0,
+                screen: *screen,
+            })
+            .collect()
+    }
+
+    /// Remove the image's virtual placement `placement_id`, or all of its
+    /// virtual placements for None, and detach the placeholder tiles that
+    /// resolved to them, wherever their rows are now. A placeholder that
+    /// encodes no placement id resolves to a placement with one, so tiles
+    /// are matched by what they resolved to, not by the id they carry.
+    fn kitty_remove_virtual_placements(&mut self, image_id: u32, placement_id: Option<u32>) {
+        let before = self.kitty_img.virtual_placements.clone();
+        let removed: Vec<Option<u32>> = before
+            .keys()
+            .filter(|(id, p)| *id == image_id && (placement_id.is_none() || *p == placement_id))
+            .map(|(_, p)| *p)
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        for p in &removed {
+            self.kitty_img.virtual_placements.remove(&(image_id, *p));
+        }
+        let resolved_to_removed = |tile: &ImageCell| {
+            tile.fits_to_grid()
+                && tile.image_id() == Some(image_id)
+                && resolve_virtual_placement(&before, image_id, tile.placement_id())
+                    .map_or(false, |(p, _)| removed.contains(&p))
+        };
+        for info in self.kitty_placeholder_extents(image_id) {
+            self.kitty_update_placement_lines(&info, |line| {
+                let mut detached = false;
+                for c in line.cells_mut() {
+                    detached |= c
+                        .attrs_mut()
+                        .retain_images(|tile| !resolved_to_removed(tile));
+                }
+                detached
+            });
+        }
+        self.kitty_forget_unused_placeholder_rows(image_id);
+    }
+
+    /// Once an image has no virtual placements left, no placeholder can
+    /// resolve to it anymore and its rows no longer need tracking.
+    fn kitty_forget_unused_placeholder_rows(&mut self, image_id: u32) {
+        if !self
+            .kitty_img
+            .virtual_placements
+            .keys()
+            .any(|(id, _)| *id == image_id)
+        {
+            self.kitty_img
+                .placeholder_rows
+                .retain(|(id, _), _| *id != image_id);
         }
     }
 
-    /// Placeholder cells referencing a virtual placement can be anywhere
-    /// in the visible screen, so detach across all of it rather than a
-    /// recorded placement range.
-    fn kitty_remove_virtual_placement_from_model(
-        &mut self,
-        image_id: u32,
-        placement_id: Option<u32>,
-    ) {
-        let info = PlacementInfo {
-            first_row: self.screen().visible_row_to_stable_row(0),
-            rows: self.screen().physical_rows,
-            cols: 0,
-        };
-        self.kitty_remove_placement_from_model(image_id, placement_id, info);
+    /// Placeholder cells hold the image data that was current when they
+    /// were printed. Retransmitting an image under the same id must update
+    /// them in place, since the client won't reprint unchanged placeholders.
+    /// Tiles of regular placements on the same rows are left alone.
+    fn kitty_replace_virtual_image_data(&mut self, image_id: u32, data: &Arc<ImageData>) {
+        for info in self.kitty_placeholder_extents(image_id) {
+            self.kitty_update_placement_lines(&info, |line| {
+                let mut replaced = false;
+                for c in line.cells_mut() {
+                    replaced |= c.attrs_mut().update_images(|tile| {
+                        tile.fits_to_grid() && tile.replace_data_for_image_id(image_id, data)
+                    });
+                }
+                replaced
+            });
+        }
     }
 
+    /// Remove placement `placement_id` of the image, or all of its
+    /// placements for None, regular and virtual.
     fn kitty_remove_placement(&mut self, image_id: u32, placement_id: Option<u32>) {
+        self.kitty_remove_regular_placements(image_id, placement_id);
+        self.kitty_remove_virtual_placements(image_id, placement_id);
+
+        log::trace!(
+            "after remove: there are {} placements, {} images, {} memory",
+            self.kitty_img.placements.len(),
+            self.kitty_img.id_to_data.len(),
+            self.kitty_img.used_memory,
+        );
+    }
+
+    /// Remove the image's regular placement `placement_id`, or all of its
+    /// regular placements for None.
+    fn kitty_remove_regular_placements(&mut self, image_id: u32, placement_id: Option<u32>) {
         if placement_id.is_some() {
             if let Some(info) = self.kitty_img.placements.remove(&(image_id, placement_id)) {
                 log::trace!("removed placement {} {:?}", image_id, placement_id);
                 self.kitty_remove_placement_from_model(image_id, placement_id, info);
-            }
-            if self
-                .kitty_img
-                .virtual_placements
-                .remove(&(image_id, placement_id))
-                .is_some()
-            {
-                self.kitty_remove_virtual_placement_from_model(image_id, placement_id);
             }
         } else {
             let mut to_clear = vec![];
@@ -625,35 +886,23 @@ impl TerminalState {
                     self.kitty_remove_placement_from_model(image_id, p, info);
                 }
             }
-
-            let mut to_clear = vec![];
-            for (id, p) in self.kitty_img.virtual_placements.keys() {
-                if *id == image_id {
-                    to_clear.push(*p);
-                }
-            }
-            for p in to_clear.into_iter() {
-                self.kitty_img.virtual_placements.remove(&(image_id, p));
-                self.kitty_remove_virtual_placement_from_model(image_id, p);
-            }
         }
-
-        log::trace!(
-            "after remove: there are {} placements, {} images, {} memory",
-            self.kitty_img.placements.len(),
-            self.kitty_img.id_to_data.len(),
-            self.kitty_img.used_memory,
-        );
     }
 
     pub(crate) fn kitty_remove_all_placements(&mut self, delete: bool) {
         for ((image_id, p), info) in std::mem::take(&mut self.kitty_img.placements).into_iter() {
             self.kitty_remove_placement_from_model(image_id, p, info);
         }
-        for ((image_id, p), _) in std::mem::take(&mut self.kitty_img.virtual_placements).into_iter()
-        {
-            self.kitty_remove_virtual_placement_from_model(image_id, p);
+        let images: HashSet<u32> = self
+            .kitty_img
+            .virtual_placements
+            .keys()
+            .map(|(id, _)| *id)
+            .collect();
+        for image_id in images {
+            self.kitty_remove_virtual_placements(image_id, None);
         }
+        self.kitty_img.placeholder_rows.clear();
         if delete {
             self.kitty_img.id_to_data.clear();
             self.kitty_img.used_memory = 0;
@@ -1146,7 +1395,9 @@ impl TerminalState {
         let img = self
             .raw_image_to_image_data(img)
             .context("storing image data")?;
-        self.kitty_img.record_id_to_data(image_id, img);
+        self.kitty_img.record_id_to_data(image_id, Arc::clone(&img));
+        self.kitty_replace_virtual_image_data(image_id, &img);
+        self.kitty_resolve_pending_placeholders();
 
         if image_number.is_some() {
             self.kitty_send_response(
