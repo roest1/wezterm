@@ -113,11 +113,13 @@ jobs:
 
       # get-deps installs without refreshing the package index first, and a
       # runner image's index can be older than its mirror: a 404 on a package.
+      # It also checks rustc's version, and rustup looks for its toolchain in
+      # the home of the user running it: without RUSTUP_HOME, root has none.
       - name: Install build dependencies
         if: steps.merge.outputs.uptodate != 'true'
         run: |
           sudo apt-get update -q
-          sudo env CI=yes PATH="$PATH" ./get-deps
+          sudo env CI=yes PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" ./get-deps
 
       # Debug build of the crates the patches change. The shader tests that
       # need a GPU skip themselves without one.
