@@ -57,6 +57,7 @@ jobs:
               7926:69174400eeecd71eb1bd959666981f00847a0b62
               8428:74cc9cd9cadd4d2a89807d91b73e4257b6a7e5ff
               8285:9557eac2ad0636c7ce9780ade058e8ae06574155
+              8531:5614cb8bb4608a10c36c7bab93a752bad57016e5
           - branch: shaders
             from: origin daily
             from_name: daily
