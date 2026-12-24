@@ -55,6 +55,7 @@ jobs:
             carried: >-
               8295:9c9897d7335b4d5d384d9365474530a6fb5d648d
               7926:69174400eeecd71eb1bd959666981f00847a0b62
+              8428:74cc9cd9cadd4d2a89807d91b73e4257b6a7e5ff
           - branch: shaders
             from: origin daily
             from_name: daily
@@ -112,17 +113,22 @@ jobs:
 
       # get-deps installs without refreshing the package index first, and a
       # runner image's index can be older than its mirror: a 404 on a package.
+      # It also checks rustc's version, and rustup looks for its toolchain in
+      # the home of the user running it: without RUSTUP_HOME, root has none.
       - name: Install build dependencies
         if: steps.merge.outputs.uptodate != 'true'
         run: |
           sudo apt-get update -q
-          sudo env CI=yes PATH="$PATH" ./get-deps
+          sudo env CI=yes PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" ./get-deps
 
       # Debug build of the crates the patches change. The shader tests that
       # need a GPU skip themselves without one.
       - name: Build and test
         if: steps.merge.outputs.uptodate != 'true'
-        run: cargo test -p wezterm-gui -p config -p window -p mux --features window/wayland
+        run: >-
+          cargo test -p wezterm-gui -p config -p window -p mux
+          -p wezterm-term -p wezterm-cell -p wezterm-surface -p wezterm-escape-parser -p codec
+          --features window/wayland
 
       - name: Push the merge
         if: steps.merge.outputs.uptodate != 'true'

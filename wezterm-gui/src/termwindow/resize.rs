@@ -232,6 +232,12 @@ impl super::TermWindow {
                 dpi: dimensions.dpi,
             };
 
+            let (
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
+            ) = ResizeIncrementCalculator::padding_for_minimum(&config, h_context, v_context);
             let ri_calc = ResizeIncrementCalculator {
                 x: self.render_metrics.cell_size.width as u16,
                 y: self.render_metrics.cell_size.height as u16,
@@ -239,6 +245,10 @@ impl super::TermWindow {
                 padding_top: padding_top,
                 padding_right: padding_right,
                 padding_bottom: padding_bottom,
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
                 border: border,
                 tab_bar_height: tab_bar_height as usize,
             };
@@ -290,6 +300,12 @@ impl super::TermWindow {
                 dpi: dimensions.dpi as u32,
             };
 
+            let (
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
+            ) = ResizeIncrementCalculator::padding_for_minimum(&config, h_context, v_context);
             let ri_calc = ResizeIncrementCalculator {
                 x: self.render_metrics.cell_size.width as u16,
                 y: self.render_metrics.cell_size.height as u16,
@@ -297,6 +313,10 @@ impl super::TermWindow {
                 padding_top: padding_top,
                 padding_right: padding_right,
                 padding_bottom: padding_bottom,
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
                 border: border,
                 tab_bar_height: tab_bar_height as usize,
             };

@@ -549,8 +549,10 @@ pub(crate) struct PendingEvent {
 
 /// How far in from a window edge a press resizes the window, in surface units.
 const RESIZE_BORDER: i32 = 5;
-/// The size of the square in each corner that resizes both ways. Bigger than
-/// the border, as a compositor may round the corner and hide its outermost part.
+/// How far from a corner a press resizes both ways. Bottom corners are full
+/// squares of this size, since a compositor may round them and hide their
+/// outermost part. Top corners stay along the border rim (L-shaped) so the
+/// interior of the first tab in a frameless tab bar stays clickable.
 const RESIZE_CORNER: i32 = 16;
 
 fn resize_edge(
@@ -565,14 +567,23 @@ fn resize_edge(
         return None;
     }
     let near_side = x < corner || x >= width - corner;
-    let near_top_or_bottom = y < corner || y >= height - corner;
-    let reach = if near_side && near_top_or_bottom {
-        corner
-    } else {
-        border
-    };
-    let (left, right) = (x < reach, x >= width - reach);
-    let (top, bottom) = (y < reach, y >= height - reach);
+    let near_bottom = y >= height - corner;
+    if near_side && near_bottom {
+        return Some(if x < corner {
+            XdgResizeEdge::BottomLeft
+        } else {
+            XdgResizeEdge::BottomRight
+        });
+    }
+    let on_side = x < border || x >= width - border;
+    let on_top_or_bottom = y < border || y >= height - border;
+    if !on_side && !on_top_or_bottom {
+        return None;
+    }
+    let left = x < if on_top_or_bottom { corner } else { border };
+    let right = x >= width - if on_top_or_bottom { corner } else { border };
+    let top = y < if on_side { corner } else { border };
+    let bottom = y >= height - if on_side { corner } else { border };
     Some(match (left, right, top, bottom) {
         (true, _, true, _) => XdgResizeEdge::TopLeft,
         (_, true, true, _) => XdgResizeEdge::TopRight,
@@ -617,16 +628,23 @@ mod resize_edge_tests {
     }
 
     #[test]
-    fn corners_are_squares() {
+    fn corners_bottom_squares_top_rims() {
+        // Top corners reach along the 5px edge rim without stealing the
+        // interior of the frameless tab bar.
         assert_eq!(at(0, 15), Some(XdgResizeEdge::TopLeft));
-        assert_eq!(at(15, 15), Some(XdgResizeEdge::TopLeft));
-        assert_eq!(at(785, 585), Some(XdgResizeEdge::BottomRight));
-        assert_eq!(at(0, 16), Some(XdgResizeEdge::Left));
-        assert_eq!(at(16, 0), Some(XdgResizeEdge::Top));
         assert_eq!(at(15, 0), Some(XdgResizeEdge::TopLeft));
         assert_eq!(at(785, 0), Some(XdgResizeEdge::TopRight));
+        assert_eq!(at(799, 15), Some(XdgResizeEdge::TopRight));
+        assert_eq!(at(10, 10), None);
+        assert_eq!(at(15, 15), None);
+        assert_eq!(at(785, 15), None);
+        // Bottom corners remain full 16x16 squares for rounded corners.
         assert_eq!(at(0, 585), Some(XdgResizeEdge::BottomLeft));
+        assert_eq!(at(15, 585), Some(XdgResizeEdge::BottomLeft));
+        assert_eq!(at(785, 585), Some(XdgResizeEdge::BottomRight));
         assert_eq!(at(799, 599), Some(XdgResizeEdge::BottomRight));
+        assert_eq!(at(0, 16), Some(XdgResizeEdge::Left));
+        assert_eq!(at(16, 0), Some(XdgResizeEdge::Top));
     }
 
     #[test]
@@ -911,6 +929,10 @@ impl WaylandWindowInner {
         }
 
         if !PendingMouse::in_window(&pending_mouse) {
+            // If the compositor revoked pointer focus mid-drag (e.g. Overview
+            // or Alt-Tab), no button release will arrive; clear our mask so
+            // edge hover and future clicks aren't left stuck.
+            self.mouse_buttons = MouseButtons::NONE;
             self.events.dispatch(WindowEvent::MouseLeave);
             self.refresh_frame();
         }

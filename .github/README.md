@@ -14,16 +14,36 @@ request is merged, `main` brings that change in and the row goes.
 | --- | --- | --- | --- |
 | Feature | Reorder tabs by dragging them; the tab bar repaints during the drag and shows the tab floating under the pointer | [wezterm#7926](https://github.com/wezterm/wezterm/pull/7926), on [#6527](https://github.com/wezterm/wezterm/pull/6527) | Open pull request |
 | Feature | Move the window by dragging its tab bar, on Wayland | [wezterm#8295](https://github.com/wezterm/wezterm/pull/8295) | Open pull request |
+| Feature | Draw kitty graphics images placed with Unicode placeholders, which tie a picture to text cells so it scrolls with them. Claude Code sends a mod's pictures this way, once `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` is set | [wezterm#8428](https://github.com/wezterm/wezterm/pull/8428) | Open pull request |
 | Feature | Drag a tab out of the tab bar to move it, splits included, to a new window | [a4aa6c8](https://github.com/roest1/wezterm/commit/a4aa6c850), from the idea in [#7431](https://github.com/wezterm/wezterm/pull/7431) | Not offered |
 | Fix | Wayland: a window without a title bar (`window_decorations = "RESIZE"`) resizes by its edges, which GNOME does not draw for it | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
 | Fix | Wayland: the click after moving the window by its tab bar is no longer swallowed | [9d688b8](https://github.com/roest1/wezterm/commit/9d688b88a) | Not offered |
-| Fix | Wayland: the resize cursor shows on the edges, and the corners are 16-unit squares, easier to grab where a compositor rounds them | [3e0b439](https://github.com/roest1/wezterm/commit/3e0b439a3) | Not offered |
+| Fix | Wayland: the resize cursor shows on the edges; bottom corners are 16-unit squares for rounded corners, top corners follow the 5-unit edge rim so the first tab stays clickable | [3e0b439](https://github.com/roest1/wezterm/commit/3e0b439a3) | Not offered |
 | Fix | A window cannot be made narrower than 10 columns (plus its padding): narrower, readline takes the width to be 80 or lays out its prompt wrongly, and what it drew is scrambled when the window widens again | [9513b01](https://github.com/roest1/wezterm/commit/9513b0116) | Not offered |
 
 The `shaders` branch is `daily` plus
 [wezterm#8076](https://github.com/wezterm/wezterm/pull/8076) (custom
 post-processing shaders, Ghostty's GLSL included), for trying out. It is not
 packaged.
+
+## Known limitations
+
+Expected behavior from Wayland and WezTerm's mux architecture, not bugs in the
+fork:
+
+- **Tearing off a tab on Wayland opens where the compositor places it, not at
+  the drop point.** `xdg_toplevel` does not allow clients to choose global
+  screen coordinates for a new window, so GNOME/Mutter places the detached
+  window using its normal window-placement heuristic.
+- **Tearing off a multi-pane split tab on a remote/mux domain is skipped.**
+  Tabs owned by `wezterm-mux-server` (e.g. `wezterm connect mux`) can only be
+  detached via the server's single-pane move RPC; dragging a multi-pane mux tab
+  out logs a warning and leaves it in place. Single-pane mux tabs and all local
+  tabs (splits included) detach normally.
+- **Frameless edge resizing requires `window_decorations = "RESIZE"`.** Setting
+  `window_decorations = "NONE"` disables edge resizing by design (on Wayland
+  both render identically with no title bar; `"RESIZE"` only enables the edge
+  and corner resize zones).
 
 ## When to go back to WezTerm's own build
 

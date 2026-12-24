@@ -547,6 +547,9 @@ impl TermWindow {
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
             self.is_click_to_focus_window = false;
+            self.dragging = None;
+            self.dragging_tab_start_offset = None;
+            self.window_drag_position = None;
 
             for state in self.pane_state.borrow_mut().values_mut() {
                 state.mouse_terminal_coords.take();
@@ -879,6 +882,12 @@ impl TermWindow {
             myself.config_subscription.replace(config_subscription);
             // Always set: it carries the minimum size, which applies whether
             // or not the window resizes in steps of a cell.
+            let (
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
+            ) = ResizeIncrementCalculator::padding_for_minimum(&config, h_context, v_context);
             let incr: ResizeIncrement = ResizeIncrementCalculator {
                 x: myself.render_metrics.cell_size.width as u16,
                 y: myself.render_metrics.cell_size.height as u16,
@@ -886,6 +895,10 @@ impl TermWindow {
                 padding_top: padding_top,
                 padding_right: padding_right,
                 padding_bottom: padding_bottom,
+                fixed_padding_width,
+                fixed_padding_height,
+                percent_padding_width,
+                percent_padding_height,
                 border: border,
                 tab_bar_height: tab_bar_height,
             }
