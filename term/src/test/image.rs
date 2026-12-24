@@ -413,6 +413,45 @@ fn kitty_unicode_placeholder_follows_retransmitted_image() {
     assert_ne!(lines[0].current_seqno(), seqno_before);
 }
 
+/// A video frame is larger than one escape sequence may carry, so clients
+/// split it with `m=1`. Only the first chunk says which frame to edit and how
+/// large the data is; the edit must wait for the last one, and then show in
+/// the placeholders already on the screen.
+#[test]
+fn kitty_chunked_frame_edit_reaches_placeholders() {
+    let mut term = placeholder_tiles(3, 0, "");
+    let printed = first_image(&term).hash();
+
+    // A 2x2 opaque green image in three chunks, painted at the top left.
+    term.print("\x1b_Ga=f,i=42,r=1,X=1,f=32,s=2,v=2,q=2,m=1;AP8A/wD/\x1b\\");
+    term.print("\x1b_Ga=f,q=2,m=1;AP8A/wD/\x1b\\");
+    assert_eq!(first_image(&term).hash(), printed);
+    term.print("\x1b_Ga=f,q=2,m=0;AP8A/w==\x1b\\");
+
+    for x in 0..2 {
+        let tile = tile_at(&term, x);
+        match &*tile.image_data().data() {
+            ImageDataType::Rgba8 { data, width, .. } => {
+                let second_row = *width as usize * 4;
+                assert_eq!(&data[..8], &[0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff][..]);
+                assert_eq!(
+                    &data[second_row..second_row + 8],
+                    &[0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff][..]
+                );
+            }
+            other => panic!("expected Rgba8, got {:?}", other),
+        };
+    }
+
+    // Nothing may be left over for the next image to be appended to.
+    let seq = format!("\x1b_Ga=t,i=42,t=d,f=32,s=2,v=2;{}\x1b\\", TINY_RGBA_BASE64);
+    term.print(seq.as_bytes());
+    match &*first_image(&term).data() {
+        ImageDataType::Rgba8 { data, .. } => assert_eq!(&data[..4], &[1, 2, 3, 0xff][..]),
+        other => panic!("expected Rgba8, got {:?}", other),
+    };
+}
+
 /// Prints a 2x1 placeholder grid for image 42 on the first row, then
 /// pushes it into scrollback with ordinary output.
 fn placeholders_scrolled_into_scrollback() -> TestTerm {
