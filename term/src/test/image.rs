@@ -342,7 +342,16 @@ fn kitty_frame_edit_keeps_the_stored_hash_current() {
     // a=T: transmit and display, f=32: RGBA, s/v: 2x2 pixels.
     let seq = format!("\x1b_Ga=T,t=d,f=32,s=2,v=2,i=1;{}\x1b\\", TINY_RGBA_BASE64);
     term.advance_bytes(seq.as_bytes());
-    let transmitted_hash = first_image(&term).data().compute_hash();
+    let transmitted_image = first_image(&term);
+    let transmitted_hash = transmitted_image.data().compute_hash();
+    // A second placement must be updated without another display command.
+    term.cup(0, 1);
+    term.advance_bytes(b"\x1b_Ga=p,i=1,p=2,C=1;\x1b\\");
+    let line_hashes: Vec<_> = term.screen().visible_lines()[..2]
+        .iter()
+        .map(|line| line.compute_shape_hash())
+        .collect();
+    let seqno = term.current_seqno();
 
     // a=f: transmit a frame, r=1: edit frame 1 in place, painting the top left
     // pixel opaque red over the 0x01,0x02,0x03 it arrived with.
@@ -363,6 +372,17 @@ fn kitty_frame_edit_keeps_the_stored_hash_current() {
     }
 
     assert_ne!(edited_hash, transmitted_hash);
+    drop(image);
+
+    // Rendering caches both the line shape and its quads. Editing pixels must
+    // invalidate the line and give its image a new content identity.
+    for (line, hash) in term.screen().visible_lines().iter().zip(line_hashes) {
+        assert_ne!(line.compute_shape_hash(), hash);
+        assert!(line.changed_since(seqno));
+    }
+    k9::assert_equal!(first_image(&term).hash(), edited_hash);
+    // The original data can still be shared by other image IDs or the cache.
+    k9::assert_equal!(transmitted_image.data().compute_hash(), transmitted_hash);
 }
 
 /// Clients swap what a placeholder grid shows (a video frame, a before /
@@ -391,6 +411,45 @@ fn kitty_unicode_placeholder_follows_retransmitted_image() {
     }
     // The line must be marked changed, or the gui never repaints it
     assert_ne!(lines[0].current_seqno(), seqno_before);
+}
+
+/// A video frame is larger than one escape sequence may carry, so clients
+/// split it with `m=1`. Only the first chunk says which frame to edit and how
+/// large the data is; the edit must wait for the last one, and then show in
+/// the placeholders already on the screen.
+#[test]
+fn kitty_chunked_frame_edit_reaches_placeholders() {
+    let mut term = placeholder_tiles(3, 0, "");
+    let printed = first_image(&term).hash();
+
+    // A 2x2 opaque green image in three chunks, painted at the top left.
+    term.print("\x1b_Ga=f,i=42,r=1,X=1,f=32,s=2,v=2,q=2,m=1;AP8A/wD/\x1b\\");
+    term.print("\x1b_Ga=f,q=2,m=1;AP8A/wD/\x1b\\");
+    assert_eq!(first_image(&term).hash(), printed);
+    term.print("\x1b_Ga=f,q=2,m=0;AP8A/w==\x1b\\");
+
+    for x in 0..2 {
+        let tile = tile_at(&term, x);
+        match &*tile.image_data().data() {
+            ImageDataType::Rgba8 { data, width, .. } => {
+                let second_row = *width as usize * 4;
+                assert_eq!(&data[..8], &[0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff][..]);
+                assert_eq!(
+                    &data[second_row..second_row + 8],
+                    &[0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff][..]
+                );
+            }
+            other => panic!("expected Rgba8, got {:?}", other),
+        };
+    }
+
+    // Nothing may be left over for the next image to be appended to.
+    let seq = format!("\x1b_Ga=t,i=42,t=d,f=32,s=2,v=2;{}\x1b\\", TINY_RGBA_BASE64);
+    term.print(seq.as_bytes());
+    match &*first_image(&term).data() {
+        ImageDataType::Rgba8 { data, .. } => assert_eq!(&data[..4], &[1, 2, 3, 0xff][..]),
+        other => panic!("expected Rgba8, got {:?}", other),
+    };
 }
 
 /// Prints a 2x1 placeholder grid for image 42 on the first row, then

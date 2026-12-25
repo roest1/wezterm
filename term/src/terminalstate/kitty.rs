@@ -604,6 +604,13 @@ impl TerminalState {
                 let image_id = self.kitty_img_transmit(transmit, verbosity)?;
                 self.kitty_img_place(Some(image_id), image_number, placement, verbosity)
             }
+            KittyImage::TransmitFrame {
+                transmit,
+                frame,
+                verbosity,
+            } => self
+                .kitty_frame_transmit(transmit, frame, verbosity)
+                .context("KittyImage::TransmitFrame"),
             _ => anyhow::bail!("impossible KittImage variant"),
         }
     }
@@ -712,8 +719,16 @@ impl TerminalState {
                 frame,
                 verbosity,
             } => {
-                if let Err(err) = self.kitty_frame_transmit(transmit, frame, verbosity) {
-                    log::error!("Error {:#} while handling KittyImage::TransmitFrame", err,);
+                let more_data_follows = transmit.more_data_follows;
+                let img = KittyImage::TransmitFrame {
+                    transmit,
+                    frame,
+                    verbosity,
+                };
+                if more_data_follows {
+                    self.kitty_img.accumulator.push(img);
+                } else {
+                    self.kitty_img_inner(img)?;
                 }
             }
             KittyImage::ComposeFrame { frame, verbosity } => {
@@ -949,6 +964,31 @@ impl TerminalState {
         self.writer.flush().ok();
     }
 
+    fn kitty_replace_image_data(&mut self, image_id: u32, data: ImageDataType) {
+        let data = Arc::new(ImageData::with_data(data));
+        let seqno = self.seqno;
+        // Find the actual cells, including scrollback and the inactive screen:
+        // scrolling and reflow can move them away from the recorded placement.
+        for screen in [&mut self.screen.screen, &mut self.screen.alt_screen] {
+            screen.for_each_phys_line_mut(|_, line| {
+                if !line
+                    .visible_cells()
+                    .any(|cell| cell.attrs().images().is_some())
+                {
+                    return;
+                }
+                let mut changed = false;
+                for cell in line.cells_mut_for_attr_changes_only() {
+                    changed |= cell.attrs_mut().replace_image_data(image_id, &data);
+                }
+                if changed {
+                    line.update_last_change_seqno(seqno);
+                }
+            });
+        }
+        self.kitty_img.record_id_to_data(image_id, data);
+    }
+
     fn kitty_frame_compose(
         &mut self,
         frame: KittyImageFrameCompose,
@@ -1007,8 +1047,10 @@ impl TerminalState {
             .get(&image_id)
             .ok_or_else(|| anyhow::anyhow!("invalid image id {}", image_id))?;
 
-        let mut img = img.data();
-        match &mut *img {
+        // Images may be shared by placements and the content-addressed cache.
+        // Edit a copy so that cached data retains its original content identity.
+        let mut img = img.data().clone();
+        match &mut img {
             ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => {
                 anyhow::bail!("invalid image type")
             }
@@ -1096,6 +1138,7 @@ impl TerminalState {
             }
         }
 
+        self.kitty_replace_image_data(image_id, img);
         Ok(())
     }
 
@@ -1155,7 +1198,7 @@ impl TerminalState {
             }
         };
 
-        let mut anim = anim.data();
+        let mut anim = anim.data().clone();
         let x = frame.x.unwrap_or(0);
         let y = frame.y.unwrap_or(0);
         let frame_gap = Duration::from_millis(match frame.duration_ms {
@@ -1163,7 +1206,7 @@ impl TerminalState {
             Some(n) => n.into(),
         });
 
-        match &mut *anim {
+        match &mut anim {
             ImageDataType::EncodedLease(_) | ImageDataType::EncodedFile(_) => {
                 anyhow::bail!("Expected decoded image for image id {}", image_id)
             }
@@ -1221,7 +1264,7 @@ impl TerminalState {
                         let durations = vec![Duration::from_millis(0), frame_gap];
                         let hashes = vec![*hash, new_frame_hash];
 
-                        *anim = ImageDataType::AnimRgba8 {
+                        anim = ImageDataType::AnimRgba8 {
                             width: *width,
                             height: *height,
                             frames,
@@ -1299,6 +1342,7 @@ impl TerminalState {
             }
         }
 
+        self.kitty_replace_image_data(image_id, anim);
         Ok(())
     }
 
@@ -1417,27 +1461,19 @@ impl TerminalState {
             Ok(img)
         } else {
             let mut data = vec![];
-            let mut trans;
-            let place;
             let final_verbosity = img.verbosity();
 
             self.kitty_img.accumulator.push(img);
 
             let mut empty_data = KittyImageData::Direct(String::new());
-            match self.kitty_img.accumulator.remove(0) {
-                KittyImage::TransmitData { transmit, .. } => {
-                    trans = transmit;
-                    place = None;
-                    std::mem::swap(&mut empty_data, &mut trans.data);
-                }
-                KittyImage::TransmitDataAndDisplay {
-                    transmit,
-                    placement,
-                    ..
-                } => {
-                    place = Some(placement);
-                    trans = transmit;
-                    std::mem::swap(&mut empty_data, &mut trans.data);
+            // The first chunk says what the whole transmission is for; the
+            // ones after it only add data.
+            let mut first = self.kitty_img.accumulator.remove(0);
+            match &mut first {
+                KittyImage::TransmitData { transmit, .. }
+                | KittyImage::TransmitDataAndDisplay { transmit, .. }
+                | KittyImage::TransmitFrame { transmit, .. } => {
+                    std::mem::swap(&mut empty_data, &mut transmit.data);
                 }
                 _ => unreachable!(),
             }
@@ -1446,7 +1482,8 @@ impl TerminalState {
             for item in self.kitty_img.accumulator.drain(..) {
                 match item {
                     KittyImage::TransmitData { transmit, .. }
-                    | KittyImage::TransmitDataAndDisplay { transmit, .. } => {
+                    | KittyImage::TransmitDataAndDisplay { transmit, .. }
+                    | KittyImage::TransmitFrame { transmit, .. } => {
                         data.push(transmit.data);
                     }
                     _ => unreachable!(),
@@ -1470,20 +1507,28 @@ impl TerminalState {
                 }
             }
 
-            trans.data = KittyImageData::DirectBin(b64_decoded);
-
-            if let Some(placement) = place {
-                Ok(KittyImage::TransmitDataAndDisplay {
-                    transmit: trans,
-                    placement,
-                    verbosity: final_verbosity,
-                })
-            } else {
-                Ok(KittyImage::TransmitData {
-                    transmit: trans,
-                    verbosity: final_verbosity,
-                })
+            match &mut first {
+                KittyImage::TransmitData {
+                    transmit,
+                    verbosity,
+                }
+                | KittyImage::TransmitDataAndDisplay {
+                    transmit,
+                    verbosity,
+                    ..
+                }
+                | KittyImage::TransmitFrame {
+                    transmit,
+                    verbosity,
+                    ..
+                } => {
+                    transmit.data = KittyImageData::DirectBin(b64_decoded);
+                    *verbosity = final_verbosity;
+                }
+                _ => unreachable!(),
             }
+
+            Ok(first)
         }
     }
 }
