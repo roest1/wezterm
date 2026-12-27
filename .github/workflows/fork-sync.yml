@@ -35,8 +35,11 @@ defaults:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  # Files only this fork has, left out when comparing daily with main.
-  FORK_ONLY: .github/README.md .github/workflows/fork-sync.yml .github/workflows/copr.yml
+  # What only packaging this fork needs, left out when comparing daily with
+  # main: its own files, and the scripts that stamp versions in UTC.
+  FORK_ONLY: >-
+    .github/README.md .github/workflows/fork-sync.yml .github/workflows/copr.yml
+    ci/tag-name.sh ci/source-archive.sh ci/deploy.sh
 
 jobs:
   sync:

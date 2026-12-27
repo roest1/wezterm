@@ -23,6 +23,11 @@ request is merged, `main` brings that change in and the row goes.
 | Fix | Wayland: the resize cursor shows on the edges; bottom corners are 16-unit squares for rounded corners, top corners follow the 5-unit edge rim so the first tab stays clickable | [3e0b439](https://github.com/roest1/wezterm/commit/3e0b439a3) | Not offered |
 | Fix | A window cannot be made narrower than 10 columns (plus its padding): narrower, readline takes the width to be 80 or lays out its prompt wrongly, and what it drew is scrambled when the window widens again | [9513b01](https://github.com/roest1/wezterm/commit/9513b0116) | Not offered |
 
+Versions here are stamped in UTC, by `ci/tag-name.sh`, `ci/source-archive.sh`
+and `ci/deploy.sh`. WezTerm uses each commit's own time zone. This fork's commits
+come from two, GitHub's runners in UTC and my machines in US Eastern, so an older
+build could get the higher version and `dnf` would offer it as an upgrade.
+
 The `shaders` branch is `daily` plus
 [wezterm#8076](https://github.com/wezterm/wezterm/pull/8076) (custom
 post-processing shaders, Ghostty's GLSL included), for trying out. It is not
