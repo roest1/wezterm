@@ -1,5 +1,6 @@
 use crate::domain::ClientInner;
 use crate::pane::clientpane::ClientPane;
+use crate::pane::held_images::{hold_shown_images, MissingImages};
 use anyhow::anyhow;
 use codec::*;
 use config::{configuration, ConfigHandle};
@@ -305,7 +306,7 @@ impl RenderableInner {
     pub fn apply_changes_to_surface(
         &mut self,
         delta: GetPaneRenderChangesResponse,
-        bonus_lines: Vec<(StableRowIndex, Line)>,
+        bonus_lines: HydratedLines,
     ) {
         log::trace!(
             "apply_changes_to_surface local={} remote={}",
@@ -361,9 +362,10 @@ impl RenderableInner {
         self.seqno = delta.seqno;
 
         let config = configuration();
-        for (stable_row, line) in bonus_lines {
+        let HydratedLines { lines, missing } = bonus_lines;
+        for (stable_row, line) in lines {
             log::trace!("bonus line {} seqno={}", stable_row, line.current_seqno());
-            self.put_line(stable_row, line, &config, None);
+            self.put_line(stable_row, line, &missing, &config, None);
             dirty.remove(stable_row);
         }
 
@@ -449,10 +451,22 @@ impl RenderableInner {
         &mut self,
         stable_row: StableRowIndex,
         mut line: Line,
+        missing: &MissingImages,
         config: &ConfigHandle,
         fetch_start: Option<Instant>,
     ) {
         line.scan_and_create_hyperlinks(&config.hyperlink_rules);
+
+        if let Some(missing) = missing.get(&stable_row) {
+            if let Some(
+                LineEntry::Line(shown)
+                | LineEntry::LineAndFetching(shown, _)
+                | LineEntry::Stale(shown),
+            ) = self.lines.peek(&stable_row)
+            {
+                hold_shown_images(&mut line, shown, missing);
+            }
+        }
 
         let entry = if let Some(fetch_start) = fetch_start {
             // If we're completing a fetch, only replace entries that were
@@ -532,7 +546,7 @@ impl RenderableInner {
 
     fn apply_lines(
         local_pane_id: PaneId,
-        result: anyhow::Result<Vec<(StableRowIndex, Line)>>,
+        result: anyhow::Result<HydratedLines>,
         to_fetch: RangeSet<StableRowIndex>,
         now: Instant,
     ) -> anyhow::Result<()> {
@@ -545,12 +559,12 @@ impl RenderableInner {
             let mut inner = renderable.inner.borrow_mut();
 
             match result {
-                Ok(lines) => {
+                Ok(HydratedLines { lines, missing }) => {
                     let config = configuration();
 
                     log::trace!("fetch complete for {:?} at {:?}", to_fetch, now);
                     for (stable_row, line) in lines.into_iter() {
-                        inner.put_line(stable_row, line, &config, Some(now));
+                        inner.put_line(stable_row, line, &missing, &config, Some(now));
                     }
                 }
                 Err(err) => {
@@ -640,15 +654,21 @@ lazy_static::lazy_static! {
     static ref IMAGE_LRU: Mutex<LruCache<[u8;32], Arc<ImageData>>> = Mutex::new(LruCache::new(NonZeroUsize::new(128).unwrap()));
 }
 
+pub struct HydratedLines {
+    lines: Vec<(StableRowIndex, Line)>,
+    missing: MissingImages,
+}
+
 pub(crate) async fn hydrate_lines(
     client: Arc<ClientInner>,
     pane_id: PaneId,
     serialized_lines: SerializedLines,
-) -> Vec<(StableRowIndex, Line)> {
+) -> HydratedLines {
+    let mut missing = MissingImages::new();
     let (lines, image_cells) = serialized_lines.extract_data();
 
     if image_cells.is_empty() {
-        return lines;
+        return HydratedLines { lines, missing };
     }
 
     let mut requests = HashMap::new();
@@ -680,7 +700,8 @@ pub(crate) async fn hydrate_lines(
                 data_by_hash.insert(data.hash(), data);
             }
             Ok(GetImageCellResponse { data: None, .. }) => {
-                log::error!("no image data!");
+                // Normal while a video plays over a slow link
+                log::debug!("the server no longer has an image we asked for");
             }
 
             Err(err) => {
@@ -713,10 +734,15 @@ pub(crate) async fn hydrate_lines(
                         )));
                 }
             }
+        } else {
+            missing.entry(im.line_idx).or_default().push(im);
         }
     }
 
-    line_by_idx.into_iter().collect()
+    HydratedLines {
+        lines: line_by_idx.into_iter().collect(),
+        missing,
+    }
 }
 
 impl RenderableState {

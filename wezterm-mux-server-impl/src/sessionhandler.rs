@@ -1,3 +1,4 @@
+use crate::sent_images::SentImages;
 use crate::PKI;
 use anyhow::{anyhow, Context};
 use codec::*;
@@ -47,6 +48,7 @@ pub(crate) struct PerPane {
     seqno: SequenceNo,
     config_generation: usize,
     pub(crate) notifications: Vec<Alert>,
+    sent_images: SentImages,
 }
 
 impl PerPane {
@@ -134,6 +136,8 @@ impl PerPane {
         self.mouse_grabbed = mouse_grabbed;
         self.alt_screen_active = alt_screen_active;
 
+        self.sent_images
+            .remember(bonus_lines.iter().map(|(_, line)| line));
         let bonus_lines = bonus_lines.into();
         Some(GetPaneRenderChangesResponse {
             pane_id: pane.pane_id(),
@@ -792,6 +796,7 @@ impl SessionHandler {
             }
 
             Pdu::GetLines(GetLines { pane_id, lines }) => {
+                let per_pane = self.per_pane(pane_id);
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
@@ -809,6 +814,11 @@ impl SessionHandler {
                                     lines_and_indices.push((stable_row, line));
                                 }
                             }
+                            per_pane
+                                .lock()
+                                .unwrap()
+                                .sent_images
+                                .remember(lines_and_indices.iter().map(|(_, line)| line));
                             Ok(Pdu::GetLinesResponse(GetLinesResponse {
                                 pane_id,
                                 lines: lines_and_indices.into(),
@@ -826,11 +836,18 @@ impl SessionHandler {
                 cell_idx,
                 data_hash,
             }) => {
+                let per_pane = self.per_pane(pane_id);
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
                             let mux = Mux::get();
-                            let mut data = None;
+                            let mut data = per_pane.lock().unwrap().sent_images.get(&data_hash);
+                            if data.is_some() {
+                                return Ok(Pdu::GetImageCellResponse(GetImageCellResponse {
+                                    pane_id,
+                                    data,
+                                }));
+                            }
 
                             let pane = mux
                                 .get_pane(pane_id)
