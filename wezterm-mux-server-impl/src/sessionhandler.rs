@@ -242,6 +242,12 @@ impl SessionHandler {
         )
     }
 
+    /// Call when a pane is gone from the mux. Its sent images can take up to
+    /// 64 MB, and would otherwise be held until the client disconnects.
+    pub(crate) fn forget_pane(&mut self, pane_id: PaneId) {
+        self.per_pane.remove(&pane_id);
+    }
+
     pub fn schedule_pane_push(&mut self, pane_id: PaneId) {
         let sender = self.to_write_tx.clone();
         let per_pane = self.per_pane(pane_id);
@@ -1150,4 +1156,49 @@ async fn move_pane(
         tab_id: tab.tab_id(),
         window_id,
     }))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use termwiz::cell::CellAttributes;
+    use termwiz::image::{ImageCell, ImageData, ImageDataType, TextureCoordinate};
+    use termwiz::surface::{Line, SEQ_ZERO};
+
+    /// Record an image as sent for the pane, and return a handle that tells
+    /// whether anything still holds it.
+    fn send_image(handler: &mut SessionHandler, pane_id: PaneId) -> std::sync::Weak<ImageData> {
+        let image = Arc::new(ImageData::with_data(ImageDataType::new_single_frame(
+            1,
+            1,
+            vec![pane_id as u8; 4],
+        )));
+        let mut line = Line::from_text("a", &CellAttributes::default(), SEQ_ZERO, None);
+        line.cells_mut_for_attr_changes_only()[0]
+            .attrs_mut()
+            .set_image(Box::new(ImageCell::new(
+                TextureCoordinate::new_f32(0., 0.),
+                TextureCoordinate::new_f32(1., 1.),
+                Arc::clone(&image),
+            )));
+        handler
+            .per_pane(pane_id)
+            .lock()
+            .unwrap()
+            .sent_images
+            .remember(std::iter::once(&line));
+        Arc::downgrade(&image)
+    }
+
+    #[test]
+    fn a_closed_pane_frees_its_images() {
+        let mut handler = SessionHandler::new(PduSender::new(|_| Ok(())));
+        let closed = send_image(&mut handler, 1);
+        let open = send_image(&mut handler, 2);
+        assert!(closed.upgrade().is_some());
+
+        handler.forget_pane(1);
+        assert!(closed.upgrade().is_none());
+        assert!(open.upgrade().is_some());
+    }
 }
