@@ -133,6 +133,7 @@ jobs:
         run: >-
           cargo test -p wezterm-gui -p config -p window -p mux
           -p wezterm-term -p wezterm-cell -p wezterm-surface -p wezterm-escape-parser -p codec
+          -p wezterm-client -p wezterm-mux-server-impl
           --features window/wayland
 
       - name: Push the merge
