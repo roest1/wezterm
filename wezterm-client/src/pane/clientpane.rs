@@ -1,6 +1,7 @@
 use crate::domain::ClientInner;
+use crate::pane::in_order::InOrder;
 use crate::pane::mousestate::MouseState;
-use crate::pane::renderable::{hydrate_lines, RenderableInner, RenderableState};
+use crate::pane::renderable::{hydrate_lines, HydratedLines, RenderableInner, RenderableState};
 use anyhow::bail;
 use async_trait::async_trait;
 use codec::*;
@@ -37,6 +38,7 @@ pub struct ClientPane {
     pub remote_pane_id: PaneId,
     pub remote_tab_id: TabId,
     pub renderable: Mutex<RenderableState>,
+    render_changes: Mutex<InOrder<(GetPaneRenderChangesResponse, HydratedLines)>>,
     configured_palette: Mutex<ColorPalette>,
     palette: Mutex<ColorPalette>,
     application_palette: Mutex<bool>,
@@ -122,6 +124,7 @@ impl ClientPane {
             remote_tab_id,
             application_palette: Mutex::new(false),
             renderable: Mutex::new(render),
+            render_changes: Mutex::new(InOrder::new()),
             writer: Mutex::new(writer),
             configured_palette: Mutex::new(palette.clone()),
             palette: Mutex::new(palette),
@@ -142,15 +145,20 @@ impl ClientPane {
                 *self.mouse_grabbed.lock() = delta.mouse_grabbed;
                 *self.alt_screen_active.lock() = delta.alt_screen_active;
 
+                // Before the await, while updates are still in the order they came
+                let place = self.render_changes.lock().reserve();
                 let bonus_lines = std::mem::take(&mut delta.bonus_lines);
                 let client = { Arc::clone(&self.renderable.lock().inner.borrow().client) };
                 let bonus_lines = hydrate_lines(client, delta.pane_id, bonus_lines).await;
 
-                self.renderable
-                    .lock()
-                    .inner
-                    .borrow_mut()
-                    .apply_changes_to_surface(delta, bonus_lines);
+                let ready = self.render_changes.lock().fill(place, (delta, bonus_lines));
+                for (delta, bonus_lines) in ready {
+                    self.renderable
+                        .lock()
+                        .inner
+                        .borrow_mut()
+                        .apply_changes_to_surface(delta, bonus_lines);
+                }
             }
             Pdu::SetClipboard(SetClipboard {
                 clipboard,
